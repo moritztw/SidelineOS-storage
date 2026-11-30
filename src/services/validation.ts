@@ -1,0 +1,263 @@
+export const BYTES_PER_MIB = 1024 * 1024;
+export const BYTES_PER_GIB = 1024 * 1024 * 1024;
+export const DEFAULT_QUOTA_BYTES = 25 * BYTES_PER_GIB; // 25 GiB
+export const DEFAULT_SOFT_LIMIT_PERCENT = 90;
+
+export class StorageValidationError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+
+  constructor(message: string, code = 'VALIDATION_ERROR', statusCode = 400) {
+    super(message);
+    this.name = 'StorageValidationError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+const CLUB_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const DRIVER_ID_REGEX = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const NODE_SEGMENT_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const QUALIFIED_NODE_REGEX = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
+
+export function validateClubId(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || !CLUB_ID_REGEX.test(value)) {
+    throw new StorageValidationError(
+      'Ungültige Vereins-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich.',
+      'INVALID_CLUB_ID'
+    );
+  }
+  return value;
+}
+
+export function validateDriverId(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || !DRIVER_ID_REGEX.test(value)) {
+    throw new StorageValidationError(
+      'Ungültige Driver-ID. Erlaubt sind Kleinbuchstaben, Ziffern und Bindestriche (max. 32 Zeichen).',
+      'INVALID_DRIVER_ID'
+    );
+  }
+  return value;
+}
+
+export function validateNodeIdSegment(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || !NODE_SEGMENT_REGEX.test(value)) {
+    throw new StorageValidationError(
+      'Ungültige Node-ID. Erlaubt sind alphanumerische Zeichen sowie Punkt, Bindestrich und Unterstrich.',
+      'INVALID_NODE_ID'
+    );
+  }
+  return value;
+}
+
+export function validateQualifiedNodeId(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || !QUALIFIED_NODE_REGEX.test(value)) {
+    throw new StorageValidationError(
+      'Ungültige qualifizierte Node-ID (erwartet z. B. "s3:garage-eu-1" oder "default").',
+      'INVALID_QUALIFIED_NODE_ID'
+    );
+  }
+  const colonIdx = value.indexOf(':');
+  if (colonIdx !== -1) {
+    const driverPart = value.slice(0, colonIdx);
+    const nodePart = value.slice(colonIdx + 1);
+    validateDriverId(driverPart);
+    validateNodeIdSegment(nodePart);
+  }
+  return value;
+}
+
+export function validateSoftLimitPercent(raw: unknown, fallback = DEFAULT_SOFT_LIMIT_PERCENT): number {
+  if (raw === undefined || raw === null || raw === '') {
+    return fallback;
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 50 || n > 99) {
+    throw new StorageValidationError(
+      'Das Soft-Limit muss eine ganze Zahl zwischen 50 und 99 Prozent sein.',
+      'INVALID_SOFT_LIMIT'
+    );
+  }
+  return n;
+}
+
+function parseFiniteQuotaBytes(rawBytes: unknown, rawMiB: unknown, rawGiB: unknown): number | null {
+  if (rawBytes !== undefined && rawBytes !== null && rawBytes !== '') {
+    const n = Number(rawBytes);
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < BYTES_PER_MIB || n > Number.MAX_SAFE_INTEGER) {
+      throw new StorageValidationError(
+        'Die Speicher-Quota in Bytes muss eine ganze Zahl von mindestens 1 MiB (1.048.576 Bytes) sein.',
+        'INVALID_QUOTA_BYTES'
+      );
+    }
+    return n;
+  }
+
+  if (rawGiB !== undefined && rawGiB !== null && rawGiB !== '') {
+    const g = Number(rawGiB);
+    if (!Number.isFinite(g) || g <= 0) {
+      throw new StorageValidationError(
+        'Die Speicher-Quota in GB muss größer als 0 sein.',
+        'INVALID_QUOTA_GIB'
+      );
+    }
+    const bytes = Math.round(g * BYTES_PER_GIB);
+    if (bytes < BYTES_PER_MIB || bytes > Number.MAX_SAFE_INTEGER) {
+      throw new StorageValidationError(
+        'Die berechnete Speicher-Quota liegt außerhalb des zulässigen Bereichs (mind. 1 MB).',
+        'INVALID_QUOTA_GIB'
+      );
+    }
+    return bytes;
+  }
+
+  if (rawMiB !== undefined && rawMiB !== null && rawMiB !== '') {
+    const m = Number(rawMiB);
+    if (!Number.isFinite(m) || m < 1) {
+      throw new StorageValidationError(
+        'Die Speicher-Quota in MB muss mindestens 1 MB betragen.',
+        'INVALID_QUOTA_MIB'
+      );
+    }
+    const bytes = Math.round(m * BYTES_PER_MIB);
+    if (bytes < BYTES_PER_MIB || bytes > Number.MAX_SAFE_INTEGER) {
+      throw new StorageValidationError(
+        'Die berechnete Speicher-Quota liegt außerhalb des zulässigen Bereichs.',
+        'INVALID_QUOTA_MIB'
+      );
+    }
+    return bytes;
+  }
+
+  return null;
+}
+
+export interface ValidatedClubQuotaParams {
+  quotaBytes: number | null;
+  softLimitPercent: number;
+  explicitUnlimited: boolean;
+}
+
+export function validateClubQuotaParams(body: Record<string, unknown>): ValidatedClubQuotaParams {
+  const softLimitPercent = validateSoftLimitPercent(body.softLimitPercent, DEFAULT_SOFT_LIMIT_PERCENT);
+  const explicitUnlimited = body.explicitUnlimited === true;
+
+  const hasBytes = body.quotaBytes !== undefined;
+  const hasMiB = body.quotaMiB !== undefined && body.quotaMiB !== null && body.quotaMiB !== '';
+  const hasGiB = body.quotaGiB !== undefined && body.quotaGiB !== null && body.quotaGiB !== '';
+
+  if (explicitUnlimited) {
+    return {
+      quotaBytes: null,
+      softLimitPercent,
+      explicitUnlimited: true,
+    };
+  }
+
+  if (body.quotaBytes === null && !hasMiB && !hasGiB) {
+    return {
+      quotaBytes: null,
+      softLimitPercent,
+      explicitUnlimited: false,
+    };
+  }
+
+  if (!hasBytes && !hasMiB && !hasGiB) {
+    throw new StorageValidationError(
+      'Bitte gib eine Speicher-Quota (quotaBytes, quotaMiB oder quotaGiB) an oder wähle „Bewusst unbegrenzt“.',
+      'MISSING_QUOTA_VALUE'
+    );
+  }
+
+  const quotaBytes = parseFiniteQuotaBytes(body.quotaBytes, body.quotaMiB, body.quotaGiB);
+  if (quotaBytes === null) {
+    throw new StorageValidationError(
+      'Ungültiger Quota-Wert.',
+      'INVALID_QUOTA_VALUE'
+    );
+  }
+
+  return {
+    quotaBytes,
+    softLimitPercent,
+    explicitUnlimited: false,
+  };
+}
+
+export interface ValidatedQuotaPolicyParams {
+  defaultQuotaBytes?: number;
+  defaultSoftLimitPercent?: number;
+  defaultQualifiedNodeId?: string | null;
+  hasDefaultQualifiedNodeId: boolean;
+}
+
+export function validateQuotaPolicyParams(
+  body: Record<string, unknown>
+): ValidatedQuotaPolicyParams {
+  const hasQuotaInput =
+    (body.defaultQuotaBytes !== undefined && body.defaultQuotaBytes !== null && body.defaultQuotaBytes !== '') ||
+    (body.defaultQuotaMiB !== undefined && body.defaultQuotaMiB !== null && body.defaultQuotaMiB !== '') ||
+    (body.defaultQuotaGiB !== undefined && body.defaultQuotaGiB !== null && body.defaultQuotaGiB !== '');
+
+  const defaultQuotaBytes = hasQuotaInput
+    ? parseFiniteQuotaBytes(body.defaultQuotaBytes, body.defaultQuotaMiB, body.defaultQuotaGiB) ?? undefined
+    : undefined;
+
+  const hasSoftLimit =
+    body.defaultSoftLimitPercent !== undefined &&
+    body.defaultSoftLimitPercent !== null &&
+    body.defaultSoftLimitPercent !== '';
+
+  const defaultSoftLimitPercent = hasSoftLimit
+    ? validateSoftLimitPercent(body.defaultSoftLimitPercent)
+    : undefined;
+
+  const hasDefaultQualifiedNodeId = Object.prototype.hasOwnProperty.call(
+    body,
+    'defaultQualifiedNodeId'
+  );
+
+  let defaultQualifiedNodeId: string | null | undefined = undefined;
+  if (hasDefaultQualifiedNodeId) {
+    const raw = body.defaultQualifiedNodeId;
+    if (raw === null || raw === '') {
+      defaultQualifiedNodeId = null;
+    } else {
+      defaultQualifiedNodeId = validateQualifiedNodeId(raw);
+    }
+  }
+
+  if (
+    defaultQuotaBytes === undefined &&
+    defaultSoftLimitPercent === undefined &&
+    !hasDefaultQualifiedNodeId
+  ) {
+    throw new StorageValidationError(
+      'Mindestens ein Feld (defaultQuotaBytes / defaultQuotaMiB / defaultQuotaGiB, defaultSoftLimitPercent oder defaultQualifiedNodeId) muss angegeben werden.',
+      'EMPTY_POLICY_UPDATE'
+    );
+  }
+
+  return {
+    defaultQuotaBytes,
+    defaultSoftLimitPercent,
+    defaultQualifiedNodeId,
+    hasDefaultQualifiedNodeId,
+  };
+}
+
+export function validateCleanupDelayMinutes(raw: unknown, fallback = 60): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 43200) {
+    throw new StorageValidationError(
+      'Das Cleanup-Delay muss eine ganze Zahl zwischen 0 und 43.200 Minuten (30 Tage) sein.',
+      'INVALID_CLEANUP_DELAY'
+    );
+  }
+  return n;
+}

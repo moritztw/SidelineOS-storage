@@ -1,0 +1,6 @@
+{
+  "name": "SidelineOS Storage",
+  "description": "Backend-agnostische Speicher-, Quota-, Migrations- und Datenhandling-Schicht für SidelineOS (SDK v2.0).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

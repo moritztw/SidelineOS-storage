@@ -108,12 +108,13 @@ declare module '@sidelineos/plugin-sdk' {
 
   export interface PluginSettingsPanelManifest {
     id: string;
-    path?: string;
-    target?: SettingsPanelZiel;
+    target: SettingsPanelZiel;
+    group: string;
     label: string;
     labelEn?: string;
-    icon?: PluginIconName;
-    order?: number;
+    routeSegment: string;
+    requiredClubRoles?: ClubRolle[];
+    requiredTeamRoles?: TeamRolle[];
   }
 
   export interface PluginNavigationManifest {
@@ -261,6 +262,7 @@ declare module '@sidelineos/plugin-sdk' {
   export interface StorageProviderAdapter {
     readonly providerId: string;
     readonly label: string;
+    attachStorageDrivers?(storageDrivers: PluginCoreStorageDriversScope, db?: PluginDbScope): void;
     presignUpload(params: {
       nodeId: string;
       key: string;

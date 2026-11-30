@@ -486,6 +486,8 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
     assert.equal(manifest.sdkVersion, '2.0');
     assert.equal(manifest.minCoreVersion, '0.2.0');
     assert.equal(manifest.license, 'AGPL-3.0');
+    assert.equal(manifest.icon, 'hard-drive');
+    assert.ok(manifest.kurzbeschreibung && manifest.kurzbeschreibung.length > 10);
     assert.deepEqual(manifest.permissions, [
       'db:plugin-schema',
       'ui:system-panel',
@@ -495,7 +497,13 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
     ]);
     assert.equal(manifest.navigation.settingsPanels.length, 2);
     assert.equal(manifest.navigation.settingsPanels[0].id, 'storage-overview');
+    assert.equal(manifest.navigation.settingsPanels[0].target, 'system');
+    assert.equal(manifest.navigation.settingsPanels[0].group, 'Infrastruktur');
+    assert.equal(manifest.navigation.settingsPanels[0].routeSegment, 'storage-overview');
     assert.equal(manifest.navigation.settingsPanels[1].id, 'storage-quotas');
+    assert.equal(manifest.navigation.settingsPanels[1].target, 'system');
+    assert.equal(manifest.navigation.settingsPanels[1].group, 'Infrastruktur');
+    assert.equal(manifest.navigation.settingsPanels[1].routeSegment, 'storage-quotas');
 
     const sql = await fs.readFile(
       path.join(ROOT_DIR, 'migrations/001_storage_schema.sql'),
@@ -802,7 +810,9 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
 
     const db = createTestDb();
     const { coreAdmin } = createCoreAdminMock([], [s3Driver, localMockDriver]);
-    const plugin = createStorageBackendPlugin({ db, storageDrivers: coreAdmin.storageDrivers });
+    const plugin = createStorageBackendPlugin();
+    assert.equal(typeof plugin.storageProvider.attachStorageDrivers, 'function');
+    plugin.storageProvider.attachStorageDrivers(coreAdmin.storageDrivers, db);
 
     // Qualifiziertes Routing: s3:garage-eu-1
     const upload = await plugin.storageProvider.presignUpload({

@@ -243,6 +243,16 @@ export class StorageDriverRouter {
       providerId: 'storage',
       label: 'SidelineOS Storage',
 
+      attachStorageDrivers: (
+        storageDrivers: PluginCoreStorageDriversScope,
+        db?: PluginDbScope
+      ) => {
+        this.bindContext({
+          storageDrivers,
+          ...(db ? { db } : {}),
+        });
+      },
+
       presignUpload: async ({ nodeId, key, contentType, expiresInSeconds }) => {
         const target = await this.resolveDriverAndNode(nodeId);
         if (!target.driver.capabilities.directPresignedUrls || !target.driver.presignUpload) {

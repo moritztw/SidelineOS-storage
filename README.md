@@ -34,6 +34,12 @@ npm test
 npm run pack:plugin
 ```
 
+## Eigene `storage:driver`-Plugins entwickeln
+
+Eine vollständige Spezifikation inklusive Copy-Paste-Vorlage für AI Studio, `StorageDriverAdapter`-Vertrag, Core-Manifest-Regeln und Test-Checkliste findest du unter:
+
+- [`docs/aistudio-handshakes/storage-driver-handshake.md`](docs/aistudio-handshakes/storage-driver-handshake.md)
+
 ## Lizenz
 
 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)

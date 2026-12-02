@@ -52,6 +52,98 @@ async function parseResponse<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+interface RawClubStorageItem {
+  id?: unknown;
+  slug?: unknown;
+  name?: unknown;
+  nodeId?: unknown;
+  quotaBytes?: unknown;
+  usedBytes?: unknown;
+  softLimitPercent?: unknown;
+  auslastungProzent?: unknown;
+  softLimitErreicht?: unknown;
+  hardLimitErreicht?: unknown;
+  explicitUnlimited?: unknown;
+  speicher?: Partial<ClubSpeicherStatus> & Record<string, unknown>;
+}
+
+function toFiniteOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Normalisiert sowohl die verschachtelte Core-Antwort aus
+ * `GET /api/v2/admin/system/clubs-storage` (`{ id, slug, name, speicher: { ... } }`)
+ * als auch flache DTOs (z. B. aus `/clubs` in der Preview-Workbench).
+ */
+export function normalizeClubStorageOverview(raw: RawClubStorageItem): ClubStorageOverviewDTO {
+  const speicher =
+    raw.speicher && typeof raw.speicher === 'object' ? raw.speicher : undefined;
+
+  const nodeIdRaw = speicher?.nodeId ?? raw.nodeId;
+  const nodeId = typeof nodeIdRaw === 'string' && nodeIdRaw.trim().length > 0 ? nodeIdRaw : 'default';
+
+  const quotaBytes = toFiniteOrNull(
+    speicher && 'quotaBytes' in speicher ? speicher.quotaBytes : raw.quotaBytes
+  );
+  const usedBytes = Math.max(
+    0,
+    toFiniteOrNull(speicher && 'usedBytes' in speicher ? speicher.usedBytes : raw.usedBytes) ?? 0
+  );
+  const softLimitPercent =
+    toFiniteOrNull(
+      speicher && 'softLimitPercent' in speicher
+        ? speicher.softLimitPercent
+        : raw.softLimitPercent
+    ) ?? 90;
+
+  const rawPct = toFiniteOrNull(
+    speicher && 'auslastungProzent' in speicher
+      ? speicher.auslastungProzent
+      : raw.auslastungProzent
+  );
+  const auslastungProzent =
+    rawPct !== null
+      ? rawPct
+      : quotaBytes !== null && quotaBytes > 0
+        ? Number(((usedBytes / quotaBytes) * 100).toFixed(2))
+        : null;
+
+  const rawSoft =
+    speicher && typeof speicher.softLimitErreicht === 'boolean'
+      ? speicher.softLimitErreicht
+      : typeof raw.softLimitErreicht === 'boolean'
+        ? raw.softLimitErreicht
+        : undefined;
+  const rawHard =
+    speicher && typeof speicher.hardLimitErreicht === 'boolean'
+      ? speicher.hardLimitErreicht
+      : typeof raw.hardLimitErreicht === 'boolean'
+        ? raw.hardLimitErreicht
+        : undefined;
+
+  const softLimitErreicht =
+    rawSoft ?? (auslastungProzent !== null && auslastungProzent >= softLimitPercent);
+  const hardLimitErreicht =
+    rawHard ?? (auslastungProzent !== null && auslastungProzent >= 100);
+
+  return {
+    id: String(raw.id ?? ''),
+    slug: String(raw.slug ?? ''),
+    name: String(raw.name ?? ''),
+    nodeId,
+    quotaBytes,
+    usedBytes,
+    softLimitPercent,
+    auslastungProzent,
+    softLimitErreicht,
+    hardLimitErreicht,
+    explicitUnlimited: raw.explicitUnlimited === true,
+  };
+}
+
 export function createStorageApiClient(apiFetch: ApiFetchFn) {
   const request = async <T>(subPath: string, init?: RequestInit): Promise<T> => {
     const headers = new Headers(init?.headers ?? {});
@@ -95,9 +187,9 @@ export function createStorageApiClient(apiFetch: ApiFetchFn) {
       try {
         const pluginRes = await apiFetch('/clubs');
         if (pluginRes.ok) {
-          const payload = (await pluginRes.json()) as { clubs?: ClubStorageOverviewDTO[] };
+          const payload = (await pluginRes.json()) as { clubs?: RawClubStorageItem[] };
           if (Array.isArray(payload.clubs)) {
-            return payload.clubs;
+            return payload.clubs.map(normalizeClubStorageOverview);
           }
         }
       } catch {
@@ -106,8 +198,8 @@ export function createStorageApiClient(apiFetch: ApiFetchFn) {
       const coreRes = await fetch('/api/v2/admin/system/clubs-storage', {
         credentials: 'include',
       });
-      const data = await parseResponse<{ clubs: ClubStorageOverviewDTO[] }>(coreRes);
-      return data.clubs ?? [];
+      const data = await parseResponse<{ clubs?: RawClubStorageItem[] }>(coreRes);
+      return Array.isArray(data.clubs) ? data.clubs.map(normalizeClubStorageOverview) : [];
     },
 
     setClubQuota: async (

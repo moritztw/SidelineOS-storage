@@ -1095,4 +1095,80 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
       'migrations/001_storage_schema.sql fehlt im Archiv'
     );
   });
+
+  it('9. normalisiert verschachtelte Core-Antworten (/api/v2/admin/system/clubs-storage mit speicher-Objekt)', async () => {
+    const { build } = await import('esbuild');
+    const bundled = await build({
+      entryPoints: [path.join(ROOT_DIR, 'src/services/apiClient.ts')],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'node',
+      target: ['node22'],
+    });
+    const code = bundled.outputFiles[0].text;
+    const mod = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      assert.equal(url, '/api/v2/admin/system/clubs-storage');
+      return new Response(
+        JSON.stringify({
+          defaultQuota: { defaultQuotaBytes: 25 * BYTES_PER_GIB, defaultSoftLimitPercent: 90 },
+          clubs: [
+            {
+              id: 'club-moritz',
+              slug: 'moritz-vereine',
+              name: 'Moritz Vereine',
+              speicher: {
+                nodeId: 's3:r2-archive',
+                quotaBytes: 25 * BYTES_PER_GIB,
+                usedBytes: 13_002_342,
+                softLimitPercent: 90,
+                auslastungProzent: 0.05,
+                softLimitErreicht: false,
+                hardLimitErreicht: false,
+              },
+            },
+            {
+              id: 'club-null',
+              slug: 'kein-limit',
+              name: 'Ohne Limit',
+              speicher: {
+                nodeId: 's3:r2-archive',
+                quotaBytes: null,
+                usedBytes: 0,
+                softLimitPercent: 90,
+                auslastungProzent: null,
+                softLimitErreicht: false,
+                hardLimitErreicht: false,
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    try {
+      const api = mod.createStorageApiClient(async () => new Response('{}', { status: 404 }));
+      const clubs = await api.listClubsStorage();
+
+      assert.equal(clubs.length, 2);
+      assert.equal(clubs[0].nodeId, 's3:r2-archive');
+      assert.equal(clubs[0].quotaBytes, 25 * BYTES_PER_GIB);
+      assert.equal(clubs[0].usedBytes, 13_002_342);
+      assert.equal(clubs[0].softLimitPercent, 90);
+      assert.equal(clubs[0].auslastungProzent, 0.05);
+      assert.equal(clubs[0].softLimitErreicht, false);
+      assert.equal(clubs[0].hardLimitErreicht, false);
+
+      assert.equal(clubs[1].quotaBytes, null);
+      assert.equal(clubs[1].auslastungProzent, null);
+      assert.equal(clubs[1].nodeId, 's3:r2-archive');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
+

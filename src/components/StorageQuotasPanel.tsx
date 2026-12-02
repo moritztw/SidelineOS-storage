@@ -137,7 +137,7 @@ export function StorageQuotasPanel({
         club.name.toLowerCase().includes(q) ||
         club.slug.toLowerCase().includes(q) ||
         club.id.toLowerCase().includes(q) ||
-        club.nodeId.toLowerCase().includes(q)
+        (club.nodeId ?? '').toLowerCase().includes(q)
       );
     });
   }, [clubs, filter, searchQuery]);
@@ -519,15 +519,19 @@ export function StorageQuotasPanel({
               </thead>
               <tbody className="divide-y divide-sl-border">
                 {filteredClubs.map((club) => {
-                  const isUnconfigured = club.quotaBytes === null && !club.explicitUnlimited;
-                  const isUnlimited = club.quotaBytes === null && Boolean(club.explicitUnlimited);
+                  const hasFiniteQuota =
+                    typeof club.quotaBytes === 'number' && Number.isFinite(club.quotaBytes);
+                  const isUnconfigured = !hasFiniteQuota && !club.explicitUnlimited;
+                  const isUnlimited = !hasFiniteQuota && Boolean(club.explicitUnlimited);
                   const pct =
-                    club.auslastungProzent !== null
+                    typeof club.auslastungProzent === 'number' &&
+                    Number.isFinite(club.auslastungProzent)
                       ? Math.max(0, club.auslastungProzent)
-                      : club.quotaBytes && club.quotaBytes > 0
-                        ? (club.usedBytes / club.quotaBytes) * 100
+                      : hasFiniteQuota && club.quotaBytes! > 0
+                        ? (club.usedBytes / club.quotaBytes!) * 100
                         : null;
-                  const barWidth = pct !== null ? Math.min(100, pct) : 0;
+                  const barWidth =
+                    pct !== null && Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0;
 
                   const stateInfo = club.hardLimitErreicht
                     ? { label: t.stateHardLimit, cls: 'text-sl-danger-text' }
@@ -566,11 +570,11 @@ export function StorageQuotasPanel({
                       </td>
 
                       <td className="min-w-[190px] px-4 py-3.5 align-middle">
-                        {club.quotaBytes !== null ? (
+                        {hasFiniteQuota ? (
                           <div className="space-y-1.5">
                             <div className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums">
                               <span className="text-sl-primary">
-                                {formatBytes(club.quotaBytes, locale)}
+                                {formatBytes(club.quotaBytes!, locale)}
                               </span>
                               <span className="text-sl-muted">
                                 {pct !== null ? `${pct.toFixed(1)} %` : '—'} · Soft{' '}

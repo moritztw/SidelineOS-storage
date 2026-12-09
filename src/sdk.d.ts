@@ -12,7 +12,7 @@ declare module '@sidelineos/plugin-sdk' {
   export type TeamRolle = 'TEAM_ADMIN' | 'STAFF' | 'MEMBER';
   export type MitgliedschaftStatus = 'ACTIVE' | 'PENDING' | 'SUSPENDED';
   export type TeamStatus = 'ACTIVE' | 'ARCHIVED';
-  export type ScopeTyp = 'club' | 'team';
+  export type ScopeTyp = 'user' | 'club' | 'team';
   export type NotificationPrioritaet = 'info' | 'warning' | 'urgent';
 
   export const SIDELINE_SDK_VERSION: '2.0';
@@ -84,6 +84,15 @@ declare module '@sidelineos/plugin-sdk' {
     auslastungProzent: number | null;
     softLimitErreicht: boolean;
     hardLimitErreicht: boolean;
+  }
+
+  export type BenutzerSpeicherStatus = ClubSpeicherStatus;
+
+  export interface UserSpeicherUebersichtEintrag {
+    uuid: string;
+    benutzername: string;
+    vollerName: string;
+    speicher: BenutzerSpeicherStatus;
   }
 
   export interface ClubKontext {
@@ -333,11 +342,25 @@ declare module '@sidelineos/plugin-sdk' {
     reconcileClubUsage(clubId: string, exactUsedBytes: number): Promise<ClubSpeicherStatus | null>;
     getDefaultQuota?(): Promise<CoreStorageDefaultQuota>;
     setDefaultQuota?(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
+    listUserStorages?(): Promise<UserSpeicherUebersichtEintrag[]>;
+    getUserStorage?(userUuid: string): Promise<BenutzerSpeicherStatus | null>;
+    setUserQuota?(
+      userUuid: string,
+      params: { quotaBytes: number | null; softLimitPercent?: number }
+    ): Promise<BenutzerSpeicherStatus | null>;
+    reconcileUserUsage?(
+      userUuid: string,
+      exactUsedBytes: number
+    ): Promise<BenutzerSpeicherStatus | null>;
+    getDefaultUserQuota?(): Promise<CoreStorageDefaultQuota>;
+    setDefaultUserQuota?(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
   }
 
   export interface PluginCoreStorageNodesScope {
     getClubNode(clubId: string): Promise<string | null>;
     assignClubNode(clubId: string, nodeId: string): Promise<ClubSpeicherStatus | null>;
+    getUserNode?(userUuid: string): Promise<string | null>;
+    assignUserNode?(userUuid: string, nodeId: string): Promise<BenutzerSpeicherStatus | null>;
   }
 
   export interface PluginCoreAdminScope {

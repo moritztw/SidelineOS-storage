@@ -1,4 +1,4 @@
-import type { ClubSpeicherStatus } from '@sidelineos/plugin-sdk';
+import type { BenutzerSpeicherStatus, ClubSpeicherStatus } from '@sidelineos/plugin-sdk';
 import type {
   ApplyDefaultQuotaResult,
   CleanupProcessResult,
@@ -7,12 +7,15 @@ import type {
   DriverNodeHealthDTO,
   DriversOverviewResponseDTO,
   MigrateClubNodeResult,
+  MigrateUserNodeResult,
   PluginStatusDTO,
   QuotaPolicyUpdateInput,
   QuotaUpdateInput,
   ReconcileClubUsageResult,
+  ReconcileUserUsageResult,
   StorageJobRunDTO,
   StorageQuotaPolicyDTO,
+  UserStorageOverviewDTO,
 } from '../types/storage';
 
 export type ApiFetchFn = (subPfad: string, init?: RequestInit) => Promise<Response>;
@@ -52,10 +55,7 @@ async function parseResponse<T>(res: Response): Promise<T> {
   return data as T;
 }
 
-interface RawClubStorageItem {
-  id?: unknown;
-  slug?: unknown;
-  name?: unknown;
+interface RawStorageStatusFields {
   nodeId?: unknown;
   quotaBytes?: unknown;
   usedBytes?: unknown;
@@ -67,18 +67,25 @@ interface RawClubStorageItem {
   speicher?: Partial<ClubSpeicherStatus> & Record<string, unknown>;
 }
 
+interface RawClubStorageItem extends RawStorageStatusFields {
+  id?: unknown;
+  slug?: unknown;
+  name?: unknown;
+}
+
+interface RawUserStorageItem extends RawStorageStatusFields {
+  uuid?: unknown;
+  benutzername?: unknown;
+  vollerName?: unknown;
+}
+
 function toFiniteOrNull(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
 
-/**
- * Normalisiert sowohl die verschachtelte Core-Antwort aus
- * `GET /api/v2/admin/system/clubs-storage` (`{ id, slug, name, speicher: { ... } }`)
- * als auch flache DTOs (z. B. aus `/clubs` in der Preview-Workbench).
- */
-export function normalizeClubStorageOverview(raw: RawClubStorageItem): ClubStorageOverviewDTO {
+function normalizeStatusFields(raw: RawStorageStatusFields) {
   const speicher =
     raw.speicher && typeof raw.speicher === 'object' ? raw.speicher : undefined;
 
@@ -130,9 +137,6 @@ export function normalizeClubStorageOverview(raw: RawClubStorageItem): ClubStora
     rawHard ?? (auslastungProzent !== null && auslastungProzent >= 100);
 
   return {
-    id: String(raw.id ?? ''),
-    slug: String(raw.slug ?? ''),
-    name: String(raw.name ?? ''),
     nodeId,
     quotaBytes,
     usedBytes,
@@ -141,6 +145,29 @@ export function normalizeClubStorageOverview(raw: RawClubStorageItem): ClubStora
     softLimitErreicht,
     hardLimitErreicht,
     explicitUnlimited: raw.explicitUnlimited === true,
+  };
+}
+
+/**
+ * Normalisiert sowohl die verschachtelte Core-Antwort aus
+ * `GET /api/v2/admin/system/clubs-storage` (`{ id, slug, name, speicher: { ... } }`)
+ * als auch flache DTOs (z. B. aus `/clubs` in der Preview-Workbench).
+ */
+export function normalizeClubStorageOverview(raw: RawClubStorageItem): ClubStorageOverviewDTO {
+  return {
+    id: String(raw.id ?? ''),
+    slug: String(raw.slug ?? ''),
+    name: String(raw.name ?? ''),
+    ...normalizeStatusFields(raw),
+  };
+}
+
+export function normalizeUserStorageOverview(raw: RawUserStorageItem): UserStorageOverviewDTO {
+  return {
+    uuid: String(raw.uuid ?? ''),
+    benutzername: String(raw.benutzername ?? ''),
+    vollerName: String(raw.vollerName ?? raw.benutzername ?? ''),
+    ...normalizeStatusFields(raw),
   };
 }
 
@@ -169,6 +196,14 @@ export function createStorageApiClient(apiFetch: ApiFetchFn) {
 
     updateQuotaPolicy: (input: QuotaPolicyUpdateInput) =>
       request<StorageQuotaPolicyDTO>('/quota-policy', {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      }),
+
+    getUserQuotaPolicy: () => request<StorageQuotaPolicyDTO>('/user-quota-policy'),
+
+    updateUserQuotaPolicy: (input: QuotaPolicyUpdateInput) =>
+      request<StorageQuotaPolicyDTO>('/user-quota-policy', {
         method: 'PUT',
         body: JSON.stringify(input),
       }),
@@ -234,6 +269,56 @@ export function createStorageApiClient(apiFetch: ApiFetchFn) {
       params: { targetQualifiedNodeId: string; cleanupDelayMinutes: number }
     ) =>
       request<MigrateClubNodeResult>(`/clubs/${encodeURIComponent(clubId)}/migrate`, {
+        method: 'POST',
+        body: JSON.stringify(params),
+      }),
+
+    listUsersStorage: async (): Promise<{
+      users: UserStorageOverviewDTO[];
+      defaultUserQuota: StorageQuotaPolicyDTO | null;
+    }> => {
+      const payload = await request<{
+        users?: RawUserStorageItem[];
+        defaultUserQuota?: StorageQuotaPolicyDTO;
+      }>('/users');
+      return {
+        users: Array.isArray(payload.users) ? payload.users.map(normalizeUserStorageOverview) : [],
+        defaultUserQuota: payload.defaultUserQuota ?? null,
+      };
+    },
+
+    setUserQuota: async (
+      userUuid: string,
+      input: QuotaUpdateInput
+    ): Promise<{ speicher: BenutzerSpeicherStatus; explicitUnlimited: boolean }> =>
+      request<{ speicher: BenutzerSpeicherStatus; explicitUnlimited: boolean }>(
+        `/users/${encodeURIComponent(userUuid)}/quota`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(input),
+        }
+      ),
+
+    reconcileUserUsage: (userUuid: string, nodeId?: string) =>
+      request<ReconcileUserUsageResult>(`/users/${encodeURIComponent(userUuid)}/reconcile`, {
+        method: 'POST',
+        body: JSON.stringify(nodeId ? { nodeId } : {}),
+      }),
+
+    assignUserNode: (userUuid: string, qualifiedNodeId: string) =>
+      request<{ userUuid: string; qualifiedNodeId: string; speicher: BenutzerSpeicherStatus }>(
+        `/users/${encodeURIComponent(userUuid)}/node`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ qualifiedNodeId }),
+        }
+      ),
+
+    migrateUser: (
+      userUuid: string,
+      params: { targetQualifiedNodeId: string; cleanupDelayMinutes: number }
+    ) =>
+      request<MigrateUserNodeResult>(`/users/${encodeURIComponent(userUuid)}/migrate`, {
         method: 'POST',
         body: JSON.stringify(params),
       }),

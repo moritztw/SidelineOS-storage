@@ -13,7 +13,7 @@ export function StorageSettingsPanels({
   const api = useMemo(() => createStorageApiClient(apiFetch), [apiFetch]);
 
   return (
-    <div className="sideline-storage-root">
+    <div data-sl-plugin="storage" className="sideline-storage-root">
       {panelId === 'storage-quotas' ? (
         <StorageQuotasPanel api={api} locale={locale} onContextRefresh={onContextRefresh} />
       ) : (

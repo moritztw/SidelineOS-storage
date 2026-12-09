@@ -4,9 +4,9 @@ import { useEffect, useMemo, useState } from 'react';
 import { formatBytes, getWoerterbuch } from '../i18n/woerterbuch';
 import { parseQualifiedNodeId } from '../services/driverContract';
 import type {
-  ClubStorageOverviewDTO,
   DriverOverviewDTO,
-  MigrateClubNodeResult,
+  MigrateScopeNodeResult,
+  StorageOwnerScopeType,
 } from '../types/storage';
 
 const DELAY_PRESETS = [
@@ -15,25 +15,34 @@ const DELAY_PRESETS = [
   { label: '24 h', value: 1440 },
 ];
 
+export interface MigrationModalTarget {
+  scopeType: StorageOwnerScopeType;
+  id: string;
+  label: string;
+  nodeId: string;
+  usedBytes: number;
+}
+
 export interface MigrationModalProps {
-  club: ClubStorageOverviewDTO;
+  target: MigrationModalTarget;
   drivers: DriverOverviewDTO[];
   locale: UnterstuetzteSprache;
   onClose: () => void;
   onMigrate: (params: {
     targetQualifiedNodeId: string;
     cleanupDelayMinutes: number;
-  }) => Promise<MigrateClubNodeResult>;
+  }) => Promise<MigrateScopeNodeResult>;
 }
 
 export function MigrationModal({
-  club,
+  target,
   drivers,
   locale,
   onClose,
   onMigrate,
 }: MigrationModalProps) {
   const t = getWoerterbuch(locale);
+  const isUserScope = target.scopeType === 'user';
 
   const selectableNodes = useMemo(() => {
     const list: Array<{
@@ -48,7 +57,7 @@ export function MigrationModal({
     for (const driver of drivers) {
       for (const node of driver.nodes) {
         const isSame =
-          node.qualifiedNodeId === club.nodeId || node.nodeId === club.nodeId;
+          node.qualifiedNodeId === target.nodeId || node.nodeId === target.nodeId;
         list.push({
           driverId: driver.driverId,
           driverLabel: driver.label,
@@ -60,14 +69,14 @@ export function MigrationModal({
       }
     }
     return list;
-  }, [drivers, club.nodeId]);
+  }, [drivers, target.nodeId]);
 
   const firstSelectable = selectableNodes.find((n) => n.selectable)?.qualifiedNodeId ?? '';
   const [targetQualifiedNodeId, setTargetQualifiedNodeId] = useState<string>(firstSelectable);
   const [cleanupDelayMinutes, setCleanupDelayMinutes] = useState<string>('60');
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<MigrateClubNodeResult | null>(null);
+  const [result, setResult] = useState<MigrateScopeNodeResult | null>(null);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -77,7 +86,7 @@ export function MigrationModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, running]);
 
-  const sourceParsed = parseQualifiedNodeId(club.nodeId);
+  const sourceParsed = parseQualifiedNodeId(target.nodeId);
   const targetParsed = parseQualifiedNodeId(targetQualifiedNodeId);
   const isCrossDriver = Boolean(
     targetParsed.driverId &&
@@ -120,23 +129,23 @@ export function MigrationModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-sl-overlay p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="migration-modal-title"
     >
-      <div className="w-full max-w-2xl rounded-xl border border-sl-border-strong bg-sl-surface text-sl-primary">
+      <div className="w-full max-w-2xl rounded-sl-lg border border-sl-border-strong bg-sl-surface text-sl-primary shadow-sl-popover">
         <div className="flex items-start justify-between gap-4 border-b border-sl-border px-6 py-4">
           <div className="min-w-0">
             <h3 id="migration-modal-title" className="text-lg font-semibold text-sl-heading">
-              {t.migrationModalTitle}
+              {isUserScope ? t.migrationModalUserTitle : t.migrationModalTitle}
             </h3>
             <p className="mt-1 text-xs text-sl-muted">
-              <span>{club.name}</span>
+              <span>{target.label}</span>
               <span className="mx-1.5" aria-hidden="true">
                 ·
               </span>
-              <span className="font-mono tabular-nums">{formatBytes(club.usedBytes, locale)}</span>
+              <span className="font-mono tabular-nums">{formatBytes(target.usedBytes, locale)}</span>
             </p>
           </div>
           <button
@@ -144,7 +153,7 @@ export function MigrationModal({
             onClick={onClose}
             disabled={running}
             aria-label={t.close}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-sl-border bg-sl-elevated text-sl-muted transition-colors hover:border-sl-border-strong hover:text-sl-heading"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-sl-md border border-sl-border bg-sl-elevated text-sl-muted transition-colors hover:border-sl-border-strong hover:text-sl-heading"
           >
             <X className="h-4 w-4" />
           </button>
@@ -152,7 +161,7 @@ export function MigrationModal({
 
         {result ? (
           <div className="space-y-5 px-6 py-5">
-            <div className="flex items-start gap-3 rounded-lg border border-sl-border-strong bg-sl-canvas p-4">
+            <div className="flex items-start gap-3 rounded-sl-md border border-sl-border-strong bg-sl-canvas p-4">
               <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-sl-success-text" />
               <div className="min-w-0 space-y-1">
                 <div className="text-sm font-semibold text-sl-heading">{t.migrationDoneTitle}</div>
@@ -192,7 +201,7 @@ export function MigrationModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover"
+                className="rounded-sl-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover"
               >
                 {t.close}
               </button>
@@ -204,8 +213,8 @@ export function MigrationModal({
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <div className="text-xs text-sl-muted">{t.migrationSourceLabel}</div>
-                <div className="mt-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3.5 py-2.5 font-mono text-sm text-sl-heading">
-                  {club.nodeId}
+                <div className="mt-1.5 rounded-sl-md border border-sl-border bg-sl-canvas px-3.5 py-2.5 font-mono text-sm text-sl-heading">
+                  {target.nodeId}
                 </div>
               </div>
 
@@ -221,7 +230,7 @@ export function MigrationModal({
                   value={targetQualifiedNodeId}
                   onChange={(e) => setTargetQualifiedNodeId(e.target.value)}
                   disabled={selectableNodes.every((n) => !n.selectable)}
-                  className="mt-1.5 w-full rounded-lg border border-sl-border-strong bg-sl-canvas px-3.5 py-2.5 font-mono text-sm text-sl-heading focus:border-sl-accent focus:outline-none disabled:opacity-50"
+                  className="mt-1.5 w-full rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3.5 py-2.5 font-mono text-sm text-sl-heading focus:border-sl-accent focus:outline-none disabled:opacity-50"
                 >
                   {selectableNodes.every((n) => !n.selectable) && (
                     <option value="">{t.migrationNoTargetNodes}</option>
@@ -233,7 +242,7 @@ export function MigrationModal({
                     >
                       {driver.nodes.map((node) => {
                         const isSame =
-                          node.qualifiedNodeId === club.nodeId || node.nodeId === club.nodeId;
+                          node.qualifiedNodeId === target.nodeId || node.nodeId === target.nodeId;
                         const disabled = node.status !== 'ACTIVE' || isSame;
                         const suffix = isSame
                           ? ' (aktuell)'
@@ -258,7 +267,7 @@ export function MigrationModal({
             </div>
 
             {isCrossDriver && (
-              <div className="rounded-lg border border-sl-border-strong bg-sl-elevated px-4 py-3 text-xs text-sl-warning-text">
+              <div className="rounded-sl-md border border-sl-border-strong bg-sl-elevated px-4 py-3 text-xs text-sl-warning-text">
                 {t.migrationCrossDriverNotice}
               </div>
             )}
@@ -278,7 +287,7 @@ export function MigrationModal({
                       key={preset.value}
                       type="button"
                       onClick={() => setCleanupDelayMinutes(String(preset.value))}
-                      className={`rounded-md border px-2.5 py-1 font-mono text-xs whitespace-nowrap transition-colors ${
+                      className={`rounded-sl-sm border px-2.5 py-1 font-mono text-xs whitespace-nowrap transition-colors ${
                         cleanupDelayMinutes === String(preset.value)
                           ? 'border-sl-accent bg-sl-elevated text-sl-accent'
                           : 'border-sl-border bg-sl-canvas text-sl-muted hover:border-sl-border-strong hover:text-sl-heading'
@@ -297,7 +306,7 @@ export function MigrationModal({
                 step={1}
                 value={cleanupDelayMinutes}
                 onChange={(e) => setCleanupDelayMinutes(e.target.value)}
-                className="w-40 rounded-lg border border-sl-border-strong bg-sl-canvas px-3 py-2 font-mono text-sm tabular-nums text-sl-heading focus:border-sl-accent focus:outline-none"
+                className="w-40 rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-2 font-mono text-sm tabular-nums text-sl-heading focus:border-sl-accent focus:outline-none"
               />
               <p className="text-xs text-sl-muted">{t.migrationCleanupDelayHint}</p>
             </div>
@@ -308,12 +317,12 @@ export function MigrationModal({
                 {t.migrationPipelineTitle}
               </div>
               <p className="mt-1.5 text-xs leading-relaxed text-sl-muted">
-                {t.migrationPipelineSummary}
+                {isUserScope ? t.migrationPipelineUserSummary : t.migrationPipelineSummary}
               </p>
             </div>
 
             {error && (
-              <div className="rounded-lg border border-sl-danger bg-sl-canvas px-4 py-2.5 text-xs text-sl-danger-text">
+              <div className="rounded-sl-md border border-sl-danger bg-sl-canvas px-4 py-2.5 text-xs text-sl-danger-text">
                 {error}
               </div>
             )}
@@ -323,14 +332,14 @@ export function MigrationModal({
                 type="button"
                 onClick={onClose}
                 disabled={running}
-                className="rounded-lg border border-sl-border bg-sl-elevated px-4 py-2 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading"
+                className="rounded-sl-md border border-sl-border bg-sl-elevated px-4 py-2 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading"
               >
                 {t.cancel}
               </button>
               <button
                 type="submit"
                 disabled={running || !targetQualifiedNodeId}
-                className="rounded-lg bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover disabled:opacity-50"
+                className="rounded-sl-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover disabled:opacity-50"
               >
                 {running ? t.migrationRunning : t.migrationStart}
               </button>

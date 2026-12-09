@@ -611,7 +611,7 @@ export function StorageOverviewPanel({
               <thead>
                 <tr className="border-b border-sl-border text-xs font-medium text-sl-muted">
                   <th className="px-6 py-3 font-medium">{t.colJobType}</th>
-                  <th className="px-4 py-3 font-medium">{t.colClub}</th>
+                  <th className="px-4 py-3 font-medium">{t.colScope}</th>
                   <th className="px-4 py-3 font-medium">{t.colRoute}</th>
                   <th className="px-4 py-3 font-medium">{t.colResult}</th>
                   <th className="px-4 py-3 text-right font-medium">{t.colProcessed}</th>
@@ -626,16 +626,33 @@ export function StorageOverviewPanel({
                       : job.jobType === 'MIGRATE'
                         ? t.jobMigrate
                         : t.jobCleanup;
+                  const scopeRaw = job.ownerScope ?? (job.clubId ? `club:${job.clubId}` : null);
+                  const scopeDisplay = scopeRaw?.startsWith('user:')
+                    ? { kind: t.scopeUserLabel, target: scopeRaw.slice('user:'.length) }
+                    : scopeRaw?.startsWith('club:')
+                      ? { kind: t.scopeClubLabel, target: scopeRaw.slice('club:'.length) }
+                      : scopeRaw
+                        ? { kind: '', target: scopeRaw }
+                        : null;
                   return (
-                    <tr key={job.id} className="transition-colors hover:bg-sl-elevated/40">
+                    <tr key={job.id} className="transition-colors hover:bg-sl-hover/40">
                       <td className="px-6 py-3 align-top">
                         <div className="text-xs font-medium text-sl-heading">{typeLabel}</div>
                         <div className="mt-0.5 max-w-md truncate text-xs text-sl-muted">
                           {job.summary}
                         </div>
                       </td>
-                      <td className="px-4 py-3 align-top font-mono text-xs text-sl-primary whitespace-nowrap">
-                        {job.clubId ?? '—'}
+                      <td className="px-4 py-3 align-top text-xs whitespace-nowrap">
+                        {scopeDisplay ? (
+                          <div>
+                            {scopeDisplay.kind && (
+                              <span className="text-sl-muted">{scopeDisplay.kind} · </span>
+                            )}
+                            <span className="font-mono text-sl-primary">{scopeDisplay.target}</span>
+                          </div>
+                        ) : (
+                          <span className="text-sl-subtle">—</span>
+                        )}
                       </td>
                       <td className="px-4 py-3 align-top font-mono text-xs text-sl-muted whitespace-nowrap">
                         {job.sourceQualifiedNodeId && job.targetQualifiedNodeId ? (

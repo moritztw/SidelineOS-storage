@@ -7,6 +7,7 @@ import type {
   StorageDriverNodeDescriptor,
 } from '@sidelineos/plugin-sdk';
 import sql001 from '../migrations/001_storage_schema.sql';
+import sql002 from '../migrations/002_scope_quotas.sql';
 import { manifest } from './manifest';
 import { formatQualifiedNodeId, StorageRouterError } from './services/driverContract';
 import { StorageDriverRouter, type StorageDriverRouterOptions } from './services/driverRouter';
@@ -14,17 +15,24 @@ import {
   applyDefaultQuotaToClubs,
   countCleanupQueue,
   getExplicitUnlimitedClubIds,
+  getExplicitUnlimitedUserUuids,
   getQuotaPolicy,
+  getUserQuotaPolicy,
   listCleanupQueue,
   listRecentJobRuns,
   migrateClubBetweenNodes,
+  migrateUserBetweenNodes,
   processCleanupQueue,
   reconcileClubStorageUsage,
+  reconcileUserStorageUsage,
   removeCleanupQueueEntry,
   setClubQuotaWithOverride,
+  setUserQuotaWithOverride,
   updateQuotaPolicy,
+  updateUserQuotaPolicy,
 } from './services/storageOperations';
 import {
+  DEFAULT_QUOTA_BYTES,
   StorageValidationError,
   validateCleanupDelayMinutes,
   validateClubId,
@@ -33,6 +41,9 @@ import {
   validateNodeIdSegment,
   validateQualifiedNodeId,
   validateQuotaPolicyParams,
+  validateUserQuotaParams,
+  validateUserQuotaPolicyParams,
+  validateUserUuid,
 } from './services/validation';
 import type {
   ClubStorageOverviewDTO,
@@ -40,6 +51,7 @@ import type {
   DriverOverviewDTO,
   DriversOverviewResponseDTO,
   PluginStatusDTO,
+  UserStorageOverviewDTO,
 } from './types/storage';
 
 const TRACKED_CAPABILITIES: readonly PrivilegiertePluginPermission[] = [
@@ -167,7 +179,7 @@ export function createStorageBackendPlugin(
           dueCleanupCount: cleanupCounts.dueCount,
           totalCleanupCount: cleanupCounts.totalCount,
           defaultQualifiedNodeId: policy.defaultQualifiedNodeId,
-          defaultQuotaBytes: policy.defaultQuotaBytes,
+          defaultQuotaBytes: policy.defaultQuotaBytes ?? DEFAULT_QUOTA_BYTES,
           defaultSoftLimitPercent: policy.defaultSoftLimitPercent,
         };
 
@@ -261,13 +273,13 @@ export function createStorageBackendPlugin(
         }
       }
 
-      // ---- GET /quota-policy ----
+      // ---- GET /quota-policy (Vereine) ----
       if (method === 'GET' && path === '/quota-policy') {
         const policy = await getQuotaPolicy(ctx.db, ctx.coreAdmin);
         return { status: 200, body: policy };
       }
 
-      // ---- PUT /quota-policy ----
+      // ---- PUT /quota-policy (Vereine) ----
       if (method === 'PUT' && path === '/quota-policy') {
         const capErr = requireCapability(ctx, 'core:storage-quota-manage');
         if (capErr) return capErr;
@@ -275,6 +287,23 @@ export function createStorageBackendPlugin(
         const body = asBodyObject(req.body);
         const validated = validateQuotaPolicyParams(body);
         const updated = await updateQuotaPolicy(ctx.db, validated, ctx.coreAdmin);
+        return { status: 200, body: updated };
+      }
+
+      // ---- GET /user-quota-policy (Benutzer) ----
+      if (method === 'GET' && path === '/user-quota-policy') {
+        const policy = await getUserQuotaPolicy(ctx.db, ctx.coreAdmin);
+        return { status: 200, body: policy };
+      }
+
+      // ---- PUT /user-quota-policy (Benutzer) ----
+      if (method === 'PUT' && path === '/user-quota-policy') {
+        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
+        if (capErr) return capErr;
+
+        const body = asBodyObject(req.body);
+        const validated = validateUserQuotaPolicyParams(body);
+        const updated = await updateUserQuotaPolicy(ctx.db, validated, ctx.coreAdmin);
         return { status: 200, body: updated };
       }
 
@@ -300,7 +329,7 @@ export function createStorageBackendPlugin(
         return { status: 200, body: result };
       }
 
-      // ---- GET /clubs (optionaler Komfort-Endpunkt, falls coreAdmin.org verfügbar) ----
+      // ---- GET /clubs ----
       if (method === 'GET' && path === '/clubs') {
         if (!ctx.coreAdmin?.org?.listClubs) {
           return {
@@ -405,7 +434,6 @@ export function createStorageBackendPlugin(
         const rawTarget = body.qualifiedNodeId ?? body.nodeId;
         const qualifiedNodeId = validateQualifiedNodeId(rawTarget);
 
-        // Prüfen, ob Node auf einem registrierten Driver auflösbar ist
         const resolved = await router.resolveDriverAndNode(qualifiedNodeId);
         const speicher = await ctx.coreAdmin.storageNodes.assignClubNode(
           clubId,
@@ -451,6 +479,215 @@ export function createStorageBackendPlugin(
 
         const result = await migrateClubBetweenNodes({
           clubId,
+          targetQualifiedNodeId,
+          cleanupDelayMinutes,
+          db: ctx.db,
+          router,
+          coreAdmin: ctx.coreAdmin,
+        });
+        return { status: 200, body: result };
+      }
+
+      // ---- GET /users (Persoenliche Benutzer-Speicherpools) ----
+      if (method === 'GET' && path === '/users') {
+        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
+        if (capErr) return capErr;
+        if (!ctx.coreAdmin?.storageQuota?.listUserStorages) {
+          return {
+            status: 501,
+            body: {
+              fehler:
+                'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.listUserStorages` noch nicht.',
+              code: 'CORE_FEATURE_UNAVAILABLE',
+            },
+          };
+        }
+
+        const [rawUsers, explicitUuids, defaultUserPolicy] = await Promise.all([
+          ctx.coreAdmin.storageQuota.listUserStorages(),
+          getExplicitUnlimitedUserUuids(ctx.db),
+          getUserQuotaPolicy(ctx.db, ctx.coreAdmin),
+        ]);
+        const explicitSet = new Set(explicitUuids);
+        const users: UserStorageOverviewDTO[] = rawUsers.map((entry) => ({
+          uuid: entry.uuid,
+          benutzername: entry.benutzername,
+          vollerName: entry.vollerName,
+          nodeId: entry.speicher.nodeId,
+          quotaBytes: entry.speicher.quotaBytes,
+          usedBytes: entry.speicher.usedBytes,
+          softLimitPercent: entry.speicher.softLimitPercent,
+          auslastungProzent: entry.speicher.auslastungProzent,
+          softLimitErreicht: entry.speicher.softLimitErreicht,
+          hardLimitErreicht: entry.speicher.hardLimitErreicht,
+          explicitUnlimited: entry.speicher.quotaBytes === null && explicitSet.has(entry.uuid),
+        }));
+
+        return {
+          status: 200,
+          body: {
+            users,
+            defaultUserQuota: defaultUserPolicy,
+          },
+        };
+      }
+
+      // ---- GET /users/:userUuid/storage ----
+      const userStorageMatch = path.match(/^\/users\/([^/]+)\/storage$/);
+      if (method === 'GET' && userStorageMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
+        if (capErr) return capErr;
+        if (!ctx.coreAdmin?.storageQuota?.getUserStorage) {
+          return {
+            status: 501,
+            body: {
+              fehler:
+                'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.getUserStorage` noch nicht.',
+              code: 'CORE_FEATURE_UNAVAILABLE',
+            },
+          };
+        }
+
+        const userUuid = validateUserUuid(decodeURIComponent(userStorageMatch[1]));
+        const [speicher, explicitUuids] = await Promise.all([
+          ctx.coreAdmin.storageQuota.getUserStorage(userUuid),
+          getExplicitUnlimitedUserUuids(ctx.db),
+        ]);
+        if (!speicher) {
+          return {
+            status: 404,
+            body: { fehler: `Benutzer '${userUuid}' wurde nicht gefunden.`, code: 'USER_NOT_FOUND' },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            userUuid,
+            speicher,
+            explicitUnlimited: speicher.quotaBytes === null && explicitUuids.includes(userUuid),
+          },
+        };
+      }
+
+      // ---- PUT /users/:userUuid/quota ----
+      const userQuotaMatch = path.match(/^\/users\/([^/]+)\/quota$/);
+      if (method === 'PUT' && userQuotaMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
+        if (capErr) return capErr;
+        if (!ctx.coreAdmin?.storageQuota) {
+          return {
+            status: 403,
+            body: {
+              fehler: 'Core-Admin-Scope `storageQuota` ist nicht verfügbar.',
+              code: 'CAPABILITY_REQUIRED',
+            },
+          };
+        }
+
+        const userUuid = validateUserUuid(decodeURIComponent(userQuotaMatch[1]));
+        const validated = validateUserQuotaParams(asBodyObject(req.body));
+        const result = await setUserQuotaWithOverride(ctx.db, userUuid, validated, ctx.coreAdmin);
+        return { status: 200, body: result };
+      }
+
+      // ---- POST /users/:userUuid/reconcile ----
+      const userReconcileMatch = path.match(/^\/users\/([^/]+)\/reconcile$/);
+      if (method === 'POST' && userReconcileMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
+        if (capErr) return capErr;
+        if (!ctx.coreAdmin?.storageQuota) {
+          return {
+            status: 403,
+            body: {
+              fehler: 'Core-Admin-Scope `storageQuota` ist nicht verfügbar.',
+              code: 'CAPABILITY_REQUIRED',
+            },
+          };
+        }
+
+        const userUuid = validateUserUuid(decodeURIComponent(userReconcileMatch[1]));
+        const body = asBodyObject(req.body);
+        const nodeIdOverride =
+          typeof body.nodeId === 'string' && body.nodeId.trim().length > 0
+            ? validateQualifiedNodeId(body.nodeId)
+            : undefined;
+
+        const result = await reconcileUserStorageUsage({
+          userUuid,
+          nodeIdOverride,
+          db: ctx.db,
+          router,
+          coreAdmin: ctx.coreAdmin,
+        });
+        return { status: 200, body: result };
+      }
+
+      // ---- PUT /users/:userUuid/node ----
+      const userNodeMatch = path.match(/^\/users\/([^/]+)\/node$/);
+      if (method === 'PUT' && userNodeMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-nodes-manage');
+        if (capErr) return capErr;
+        if (!ctx.coreAdmin?.storageNodes?.assignUserNode) {
+          return {
+            status: 501,
+            body: {
+              fehler:
+                'Die laufende SidelineOS-Core-Version unterstützt `storageNodes.assignUserNode` noch nicht.',
+              code: 'CORE_FEATURE_UNAVAILABLE',
+            },
+          };
+        }
+
+        const userUuid = validateUserUuid(decodeURIComponent(userNodeMatch[1]));
+        const body = asBodyObject(req.body);
+        const rawTarget = body.qualifiedNodeId ?? body.nodeId;
+        const qualifiedNodeId = validateQualifiedNodeId(rawTarget);
+
+        const resolved = await router.resolveDriverAndNode(qualifiedNodeId);
+        const speicher = await ctx.coreAdmin.storageNodes.assignUserNode(
+          userUuid,
+          resolved.qualifiedNodeId
+        );
+        if (!speicher) {
+          return {
+            status: 404,
+            body: { fehler: `Benutzer '${userUuid}' wurde nicht gefunden.`, code: 'USER_NOT_FOUND' },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            userUuid,
+            qualifiedNodeId: resolved.qualifiedNodeId,
+            speicher,
+          },
+        };
+      }
+
+      // ---- POST /users/:userUuid/migrate ----
+      const userMigrateMatch = path.match(/^\/users\/([^/]+)\/migrate$/);
+      if (method === 'POST' && userMigrateMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-nodes-manage');
+        if (capErr) return capErr;
+        if (!ctx.coreAdmin?.storageNodes) {
+          return {
+            status: 403,
+            body: {
+              fehler: 'Core-Admin-Scope `storageNodes` ist nicht verfügbar.',
+              code: 'CAPABILITY_REQUIRED',
+            },
+          };
+        }
+
+        const userUuid = validateUserUuid(decodeURIComponent(userMigrateMatch[1]));
+        const body = asBodyObject(req.body);
+        const targetQualifiedNodeId = validateQualifiedNodeId(
+          body.targetQualifiedNodeId ?? body.targetNodeId
+        );
+        const cleanupDelayMinutes = validateCleanupDelayMinutes(body.cleanupDelayMinutes, 60);
+
+        const result = await migrateUserBetweenNodes({
+          userUuid,
           targetQualifiedNodeId,
           cleanupDelayMinutes,
           db: ctx.db,
@@ -528,6 +765,10 @@ export function createStorageBackendPlugin(
       {
         name: '001_storage_schema.sql',
         sql: sql001,
+      },
+      {
+        name: '002_scope_quotas.sql',
+        sql: sql002,
       },
     ],
     storageProvider,

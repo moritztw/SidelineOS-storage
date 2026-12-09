@@ -56,12 +56,17 @@ export interface DriverNodeHealthDTO {
   checkedAt: string;
 }
 
+export type StorageOwnerScopeType = 'club' | 'user';
+export type StorageOwnerScope = `club:${string}` | `user:${string}`;
+
 export interface StorageQuotaPolicyDTO {
-  defaultQuotaBytes: number;
+  scopeType?: StorageOwnerScopeType;
+  defaultQuotaBytes: number | null;
   defaultSoftLimitPercent: number;
   defaultQualifiedNodeId: string | null;
   updatedAt: string;
   explicitUnlimitedClubIds: string[];
+  explicitUnlimitedScopes?: string[];
   coreSynced?: boolean;
 }
 
@@ -69,6 +74,20 @@ export interface ClubStorageOverviewDTO {
   id: string;
   slug: string;
   name: string;
+  nodeId: string;
+  quotaBytes: number | null;
+  usedBytes: number;
+  softLimitPercent: number;
+  auslastungProzent: number | null;
+  softLimitErreicht: boolean;
+  hardLimitErreicht: boolean;
+  explicitUnlimited?: boolean;
+}
+
+export interface UserStorageOverviewDTO {
+  uuid: string;
+  benutzername: string;
+  vollerName: string;
   nodeId: string;
   quotaBytes: number | null;
   usedBytes: number;
@@ -97,6 +116,7 @@ export type StorageJobStatus = 'SUCCEEDED' | 'FAILED';
 export interface StorageJobRunDTO {
   id: number;
   jobType: StorageJobType;
+  ownerScope: string | null;
   clubId: string | null;
   sourceQualifiedNodeId: string | null;
   targetQualifiedNodeId: string | null;
@@ -107,27 +127,40 @@ export interface StorageJobRunDTO {
   createdAt: string;
 }
 
-export interface ReconcileClubUsageResult {
-  clubId: string;
+export interface StorageStatusSnapshotDTO {
+  nodeId: string;
+  quotaBytes: number | null;
+  usedBytes: number;
+  softLimitPercent: number;
+  auslastungProzent: number | null;
+  softLimitErreicht: boolean;
+  hardLimitErreicht: boolean;
+}
+
+export interface ReconcileScopeUsageResult {
+  scopeType: StorageOwnerScopeType;
+  targetId: string;
+  ownerScope: StorageOwnerScope;
+  clubId?: string;
+  userUuid?: string;
   qualifiedNodeId: string;
   driverId: string;
   nodeId: string;
   objectsCounted: number;
   exactUsedBytes: number;
   previousUsedBytes: number | null;
-  storage: {
-    nodeId: string;
-    quotaBytes: number | null;
-    usedBytes: number;
-    softLimitPercent: number;
-    auslastungProzent: number | null;
-    softLimitErreicht: boolean;
-    hardLimitErreicht: boolean;
-  } | null;
+  storage: StorageStatusSnapshotDTO | null;
 }
 
-export interface MigrateClubNodeResult {
-  clubId: string;
+export type ReconcileClubUsageResult = ReconcileScopeUsageResult & { clubId: string };
+export type ReconcileUserUsageResult = ReconcileScopeUsageResult & { userUuid: string };
+
+export interface MigrateScopeNodeResult {
+  scopeType: StorageOwnerScopeType;
+  targetId: string;
+  ownerScope: StorageOwnerScope;
+  clubId?: string;
+  userUuid?: string;
   sourceQualifiedNodeId: string;
   targetQualifiedNodeId: string;
   sourceDriverId: string;
@@ -137,16 +170,11 @@ export interface MigrateClubNodeResult {
   bytesMigrated: number;
   cleanupScheduledCount: number;
   cleanupDelayMinutes: number;
-  storage: {
-    nodeId: string;
-    quotaBytes: number | null;
-    usedBytes: number;
-    softLimitPercent: number;
-    auslastungProzent: number | null;
-    softLimitErreicht: boolean;
-    hardLimitErreicht: boolean;
-  } | null;
+  storage: StorageStatusSnapshotDTO | null;
 }
+
+export type MigrateClubNodeResult = MigrateScopeNodeResult & { clubId: string };
+export type MigrateUserNodeResult = MigrateScopeNodeResult & { userUuid: string };
 
 export interface ApplyDefaultQuotaResult {
   appliedClubIds: string[];
@@ -174,7 +202,8 @@ export interface QuotaUpdateInput {
 export interface QuotaPolicyUpdateInput {
   defaultQuotaMiB?: number;
   defaultQuotaGiB?: number;
-  defaultQuotaBytes?: number;
+  defaultQuotaBytes?: number | null;
   defaultSoftLimitPercent?: number;
   defaultQualifiedNodeId?: string | null;
+  explicitUnlimited?: boolean;
 }

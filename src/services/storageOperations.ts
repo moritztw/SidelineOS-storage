@@ -1,4 +1,5 @@
 import type {
+  BenutzerSpeicherStatus,
   ClubSpeicherStatus,
   PluginCoreAdminScope,
   PluginDbScope,
@@ -8,10 +9,15 @@ import type {
   CleanupProcessResult,
   CleanupQueueEntryDTO,
   MigrateClubNodeResult,
+  MigrateScopeNodeResult,
+  MigrateUserNodeResult,
   ReconcileClubUsageResult,
+  ReconcileScopeUsageResult,
+  ReconcileUserUsageResult,
   StorageJobRunDTO,
   StorageJobStatus,
   StorageJobType,
+  StorageOwnerScopeType,
   StorageQuotaPolicyDTO,
 } from '../types/storage';
 import {
@@ -24,9 +30,11 @@ import type { StorageDriverRouter } from './driverRouter';
 import {
   DEFAULT_QUOTA_BYTES,
   DEFAULT_SOFT_LIMIT_PERCENT,
+  DEFAULT_USER_QUOTA_BYTES,
+  formatOwnerScope,
   StorageValidationError,
-  type ValidatedClubQuotaParams,
   type ValidatedQuotaPolicyParams,
+  type ValidatedScopeQuotaParams,
 } from './validation';
 
 /** Exponentielle Backoff-Staffel in Sekunden: 1m, 5m, 15m, 1h, 6h, 24h */
@@ -34,14 +42,15 @@ export const CLEANUP_BACKOFF_SECONDS = [60, 300, 900, 3600, 21600, 86400] as con
 
 interface QuotaPolicyRow {
   id: number;
-  default_quota_bytes: string | number;
+  scope_type?: StorageOwnerScopeType;
+  default_quota_bytes: string | number | null;
   default_soft_limit_percent: number;
   default_qualified_node_id: string | null;
   updated_at: string | Date;
 }
 
-interface ClubOverrideRow {
-  club_id: string;
+interface ScopeOverrideRow {
+  owner_scope: string;
   explicit_unlimited: boolean;
 }
 
@@ -59,6 +68,7 @@ interface CleanupQueueRow {
 interface JobRunRow {
   id: string | number;
   job_type: StorageJobType;
+  owner_scope?: string | null;
   club_id: string | null;
   source_qualified_node_id: string | null;
   target_qualified_node_id: string | null;
@@ -81,10 +91,37 @@ function toSafeNumber(value: string | number | null | undefined, fallback = 0): 
   return Number.isFinite(n) ? n : fallback;
 }
 
+function toNullableSafeNumber(
+  value: string | number | null | undefined,
+  fallback: number | null
+): number | null {
+  if (value === null) return null;
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function policyRowIdForScope(scopeType: StorageOwnerScopeType): number {
+  return scopeType === 'user' ? 2 : 1;
+}
+
+function defaultQuotaFallbackForScope(scopeType: StorageOwnerScopeType): number {
+  return scopeType === 'user' ? DEFAULT_USER_QUOTA_BYTES : DEFAULT_QUOTA_BYTES;
+}
+
+function objectPrefixForScope(scopeType: StorageOwnerScopeType, targetId: string): string {
+  return scopeType === 'user' ? `users/${targetId}/` : `clubs/${targetId}/`;
+}
+
+function scopeDisplayLabel(scopeType: StorageOwnerScopeType, targetId: string): string {
+  return scopeType === 'user' ? `Benutzer '${targetId}'` : `Verein '${targetId}'`;
+}
+
 export async function recordJobRun(
   db: PluginDbScope,
   params: {
     jobType: StorageJobType;
+    ownerScope?: string | null;
     clubId?: string | null;
     sourceQualifiedNodeId?: string | null;
     targetQualifiedNodeId?: string | null;
@@ -94,9 +131,13 @@ export async function recordJobRun(
     summary: string;
   }
 ): Promise<void> {
+  const derivedOwnerScope =
+    params.ownerScope ?? (params.clubId ? formatOwnerScope('club', params.clubId) : null);
+
   await db.query(
     `INSERT INTO storage_job_runs (
        job_type,
+       owner_scope,
        club_id,
        source_qualified_node_id,
        target_qualified_node_id,
@@ -105,9 +146,10 @@ export async function recordJobRun(
        bytes_processed,
        summary
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
     [
       params.jobType,
+      derivedOwnerScope,
       params.clubId ?? null,
       params.sourceQualifiedNodeId ?? null,
       params.targetQualifiedNodeId ?? null,
@@ -125,7 +167,7 @@ export async function listRecentJobRuns(
 ): Promise<StorageJobRunDTO[]> {
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   const res = await db.query<JobRunRow>(
-    `SELECT id, job_type, club_id, source_qualified_node_id, target_qualified_node_id,
+    `SELECT id, job_type, owner_scope, club_id, source_qualified_node_id, target_qualified_node_id,
             status, objects_processed, bytes_processed, summary, created_at
      FROM storage_job_runs
      ORDER BY created_at DESC, id DESC
@@ -136,6 +178,7 @@ export async function listRecentJobRuns(
   return res.rows.map((row) => ({
     id: toSafeNumber(row.id),
     jobType: row.job_type,
+    ownerScope: row.owner_scope ?? (row.club_id ? formatOwnerScope('club', row.club_id) : null),
     clubId: row.club_id,
     sourceQualifiedNodeId: row.source_qualified_node_id,
     targetQualifiedNodeId: row.target_qualified_node_id,
@@ -147,33 +190,66 @@ export async function listRecentJobRuns(
   }));
 }
 
-export async function getExplicitUnlimitedClubIds(db: PluginDbScope): Promise<string[]> {
-  const res = await db.query<ClubOverrideRow>(
-    `SELECT club_id, explicit_unlimited
-     FROM club_quota_overrides
+export async function getExplicitUnlimitedScopes(
+  db: PluginDbScope,
+  scopeType?: StorageOwnerScopeType
+): Promise<string[]> {
+  if (scopeType) {
+    const prefix = `${scopeType}:%`;
+    const res = await db.query<ScopeOverrideRow>(
+      `SELECT owner_scope, explicit_unlimited
+       FROM scope_quota_overrides
+       WHERE explicit_unlimited = TRUE AND owner_scope LIKE $1
+       ORDER BY owner_scope ASC`,
+      [prefix]
+    );
+    return res.rows.map((r) => r.owner_scope);
+  }
+
+  const res = await db.query<ScopeOverrideRow>(
+    `SELECT owner_scope, explicit_unlimited
+     FROM scope_quota_overrides
      WHERE explicit_unlimited = TRUE
-     ORDER BY club_id ASC`
+     ORDER BY owner_scope ASC`
   );
-  return res.rows.map((r) => r.club_id);
+  return res.rows.map((r) => r.owner_scope);
 }
 
-export async function getQuotaPolicy(
+export async function getExplicitUnlimitedClubIds(db: PluginDbScope): Promise<string[]> {
+  const scopes = await getExplicitUnlimitedScopes(db, 'club');
+  return scopes.map((s) => s.slice('club:'.length));
+}
+
+export async function getExplicitUnlimitedUserUuids(db: PluginDbScope): Promise<string[]> {
+  const scopes = await getExplicitUnlimitedScopes(db, 'user');
+  return scopes.map((s) => s.slice('user:'.length));
+}
+
+export async function getScopeQuotaPolicy(
   db: PluginDbScope,
+  scopeType: StorageOwnerScopeType,
   coreAdmin?: PluginCoreAdminScope
 ): Promise<StorageQuotaPolicyDTO> {
-  const [policyRes, explicitUnlimitedClubIds] = await Promise.all([
+  const [policyRes, explicitUnlimitedScopes] = await Promise.all([
     db.query<QuotaPolicyRow>(
-      `SELECT id, default_quota_bytes, default_soft_limit_percent, default_qualified_node_id, updated_at
+      `SELECT id, scope_type, default_quota_bytes, default_soft_limit_percent, default_qualified_node_id, updated_at
        FROM storage_quota_policies
-       WHERE id = 1`
+       WHERE scope_type = $1`,
+      [scopeType]
     ),
-    getExplicitUnlimitedClubIds(db),
+    getExplicitUnlimitedScopes(db, scopeType),
   ]);
 
+  const explicitUnlimitedClubIds =
+    scopeType === 'club' ? explicitUnlimitedScopes.map((s) => s.slice('club:'.length)) : [];
+
   const row = policyRes.rows[0];
+  const scopeDefaultFallback = defaultQuotaFallbackForScope(scopeType);
+
   if (row) {
     return {
-      defaultQuotaBytes: toSafeNumber(row.default_quota_bytes, DEFAULT_QUOTA_BYTES),
+      scopeType,
+      defaultQuotaBytes: toNullableSafeNumber(row.default_quota_bytes, scopeDefaultFallback),
       defaultSoftLimitPercent: toSafeNumber(
         row.default_soft_limit_percent,
         DEFAULT_SOFT_LIMIT_PERCENT
@@ -181,17 +257,26 @@ export async function getQuotaPolicy(
       defaultQualifiedNodeId: row.default_qualified_node_id ?? null,
       updatedAt: toIsoString(row.updated_at),
       explicitUnlimitedClubIds,
+      explicitUnlimitedScopes,
     };
   }
 
-  // Fallback auf Core-Standardwerte, falls Tabelle noch nicht initialisiert wurde
-  let fallbackBytes = DEFAULT_QUOTA_BYTES;
+  // Fallback auf Core-Standardwerte, falls Policy-Zeile noch nicht vorhanden ist
+  let fallbackBytes: number | null = scopeDefaultFallback;
   let fallbackSoft = DEFAULT_SOFT_LIMIT_PERCENT;
   let fallbackNode: string | null = null;
-  if (coreAdmin?.storageQuota?.getDefaultQuota) {
+
+  const coreGetter =
+    scopeType === 'user'
+      ? coreAdmin?.storageQuota?.getDefaultUserQuota
+      : coreAdmin?.storageQuota?.getDefaultQuota;
+
+  if (coreGetter) {
     try {
-      const coreDefaults = await coreAdmin.storageQuota.getDefaultQuota();
-      if (coreDefaults.defaultQuotaBytes !== null && coreDefaults.defaultQuotaBytes > 0) {
+      const coreDefaults = await coreGetter();
+      if (scopeType === 'user') {
+        fallbackBytes = coreDefaults.defaultQuotaBytes;
+      } else if (coreDefaults.defaultQuotaBytes !== null && coreDefaults.defaultQuotaBytes > 0) {
         fallbackBytes = coreDefaults.defaultQuotaBytes;
       }
       fallbackSoft = coreDefaults.defaultSoftLimitPercent;
@@ -205,47 +290,63 @@ export async function getQuotaPolicy(
   }
 
   return {
+    scopeType,
     defaultQuotaBytes: fallbackBytes,
     defaultSoftLimitPercent: fallbackSoft,
     defaultQualifiedNodeId: fallbackNode,
     updatedAt: new Date().toISOString(),
     explicitUnlimitedClubIds,
+    explicitUnlimitedScopes,
   };
 }
 
-export async function updateQuotaPolicy(
+export async function updateScopeQuotaPolicy(
   db: PluginDbScope,
+  scopeType: StorageOwnerScopeType,
   input: ValidatedQuotaPolicyParams,
   coreAdmin?: PluginCoreAdminScope
 ): Promise<StorageQuotaPolicyDTO> {
-  const current = await getQuotaPolicy(db, coreAdmin);
-  const nextQuotaBytes = input.defaultQuotaBytes ?? current.defaultQuotaBytes;
+  const current = await getScopeQuotaPolicy(db, scopeType, coreAdmin);
+  const nextQuotaBytes = input.hasDefaultQuotaBytes
+    ? input.defaultQuotaBytes ?? null
+    : current.defaultQuotaBytes;
   const nextSoftLimit = input.defaultSoftLimitPercent ?? current.defaultSoftLimitPercent;
   const nextDefaultNodeId = input.hasDefaultQualifiedNodeId
     ? input.defaultQualifiedNodeId ?? null
     : current.defaultQualifiedNodeId;
 
   const updatedAt = new Date().toISOString();
+  const rowId = policyRowIdForScope(scopeType);
 
   await db.query(
     `INSERT INTO storage_quota_policies (
        id,
+       scope_type,
        default_quota_bytes,
        default_soft_limit_percent,
        default_qualified_node_id,
        updated_at
      )
-     VALUES (1, $1, $2, $3, $4)
-     ON CONFLICT (id) DO UPDATE SET
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (scope_type) DO UPDATE SET
        default_quota_bytes = EXCLUDED.default_quota_bytes,
        default_soft_limit_percent = EXCLUDED.default_soft_limit_percent,
        default_qualified_node_id = EXCLUDED.default_qualified_node_id,
        updated_at = EXCLUDED.updated_at`,
-    [nextQuotaBytes, nextSoftLimit, nextDefaultNodeId, updatedAt]
+    [rowId, scopeType, nextQuotaBytes, nextSoftLimit, nextDefaultNodeId, updatedAt]
   );
 
   let coreSynced = false;
-  if (coreAdmin?.storageQuota?.setDefaultQuota) {
+  if (scopeType === 'user') {
+    if (coreAdmin?.storageQuota?.setDefaultUserQuota) {
+      await coreAdmin.storageQuota.setDefaultUserQuota({
+        defaultQuotaBytes: nextQuotaBytes,
+        defaultSoftLimitPercent: nextSoftLimit,
+        defaultNodeId: nextDefaultNodeId ?? 'default',
+      });
+      coreSynced = true;
+    }
+  } else if (coreAdmin?.storageQuota?.setDefaultQuota) {
     await coreAdmin.storageQuota.setDefaultQuota({
       defaultQuotaBytes: nextQuotaBytes,
       defaultSoftLimitPercent: nextSoftLimit,
@@ -254,24 +355,59 @@ export async function updateQuotaPolicy(
     coreSynced = true;
   }
 
-  const explicitUnlimitedClubIds = await getExplicitUnlimitedClubIds(db);
+  const explicitUnlimitedScopes = await getExplicitUnlimitedScopes(db, scopeType);
+  const explicitUnlimitedClubIds =
+    scopeType === 'club' ? explicitUnlimitedScopes.map((s) => s.slice('club:'.length)) : [];
 
   return {
+    scopeType,
     defaultQuotaBytes: nextQuotaBytes,
     defaultSoftLimitPercent: nextSoftLimit,
     defaultQualifiedNodeId: nextDefaultNodeId,
     updatedAt,
     explicitUnlimitedClubIds,
+    explicitUnlimitedScopes,
     coreSynced,
   };
 }
 
-export async function setClubQuotaWithOverride(
+export async function getQuotaPolicy(
   db: PluginDbScope,
-  clubId: string,
-  params: ValidatedClubQuotaParams,
+  coreAdmin?: PluginCoreAdminScope
+): Promise<StorageQuotaPolicyDTO> {
+  return getScopeQuotaPolicy(db, 'club', coreAdmin);
+}
+
+export async function updateQuotaPolicy(
+  db: PluginDbScope,
+  input: ValidatedQuotaPolicyParams,
+  coreAdmin?: PluginCoreAdminScope
+): Promise<StorageQuotaPolicyDTO> {
+  return updateScopeQuotaPolicy(db, 'club', input, coreAdmin);
+}
+
+export async function getUserQuotaPolicy(
+  db: PluginDbScope,
+  coreAdmin?: PluginCoreAdminScope
+): Promise<StorageQuotaPolicyDTO> {
+  return getScopeQuotaPolicy(db, 'user', coreAdmin);
+}
+
+export async function updateUserQuotaPolicy(
+  db: PluginDbScope,
+  input: ValidatedQuotaPolicyParams,
+  coreAdmin?: PluginCoreAdminScope
+): Promise<StorageQuotaPolicyDTO> {
+  return updateScopeQuotaPolicy(db, 'user', input, coreAdmin);
+}
+
+export async function setScopeQuotaWithOverride(
+  db: PluginDbScope,
+  scopeType: StorageOwnerScopeType,
+  targetId: string,
+  params: ValidatedScopeQuotaParams,
   coreAdmin: PluginCoreAdminScope
-): Promise<{ speicher: ClubSpeicherStatus; explicitUnlimited: boolean }> {
+): Promise<{ speicher: ClubSpeicherStatus | BenutzerSpeicherStatus; explicitUnlimited: boolean }> {
   if (!coreAdmin.storageQuota) {
     throw new StorageValidationError(
       'Capability `core:storage-quota-manage` ist nicht freigegeben.',
@@ -280,27 +416,65 @@ export async function setClubQuotaWithOverride(
     );
   }
 
-  const speicher = await coreAdmin.storageQuota.setClubQuota(clubId, {
-    quotaBytes: params.quotaBytes,
-    softLimitPercent: params.softLimitPercent,
-  });
+  let speicher: ClubSpeicherStatus | BenutzerSpeicherStatus | null = null;
+  if (scopeType === 'user') {
+    if (!coreAdmin.storageQuota.setUserQuota) {
+      throw new StorageValidationError(
+        'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.setUserQuota` nicht.',
+        'CORE_FEATURE_UNAVAILABLE',
+        501
+      );
+    }
+    speicher = await coreAdmin.storageQuota.setUserQuota(targetId, {
+      quotaBytes: params.quotaBytes,
+      softLimitPercent: params.softLimitPercent,
+    });
+  } else {
+    speicher = await coreAdmin.storageQuota.setClubQuota(targetId, {
+      quotaBytes: params.quotaBytes,
+      softLimitPercent: params.softLimitPercent,
+    });
+  }
 
   if (!speicher) {
-    throw new StorageValidationError(`Verein '${clubId}' wurde nicht gefunden.`, 'CLUB_NOT_FOUND', 404);
+    throw new StorageValidationError(
+      `${scopeDisplayLabel(scopeType, targetId)} wurde nicht gefunden.`,
+      scopeType === 'user' ? 'USER_NOT_FOUND' : 'CLUB_NOT_FOUND',
+      404
+    );
   }
 
   const explicitUnlimited = params.quotaBytes === null && params.explicitUnlimited;
+  const ownerScope = formatOwnerScope(scopeType, targetId);
 
   await db.query(
-    `INSERT INTO club_quota_overrides (club_id, explicit_unlimited, updated_at)
+    `INSERT INTO scope_quota_overrides (owner_scope, explicit_unlimited, updated_at)
      VALUES ($1, $2, $3)
-     ON CONFLICT (club_id) DO UPDATE SET
+     ON CONFLICT (owner_scope) DO UPDATE SET
        explicit_unlimited = EXCLUDED.explicit_unlimited,
        updated_at = EXCLUDED.updated_at`,
-    [clubId, explicitUnlimited, new Date().toISOString()]
+    [ownerScope, explicitUnlimited, new Date().toISOString()]
   );
 
   return { speicher, explicitUnlimited };
+}
+
+export async function setClubQuotaWithOverride(
+  db: PluginDbScope,
+  clubId: string,
+  params: ValidatedScopeQuotaParams,
+  coreAdmin: PluginCoreAdminScope
+): Promise<{ speicher: ClubSpeicherStatus; explicitUnlimited: boolean }> {
+  return setScopeQuotaWithOverride(db, 'club', clubId, params, coreAdmin);
+}
+
+export async function setUserQuotaWithOverride(
+  db: PluginDbScope,
+  userUuid: string,
+  params: ValidatedScopeQuotaParams,
+  coreAdmin: PluginCoreAdminScope
+): Promise<{ speicher: BenutzerSpeicherStatus; explicitUnlimited: boolean }> {
+  return setScopeQuotaWithOverride(db, 'user', userUuid, params, coreAdmin);
 }
 
 export async function applyDefaultQuotaToClubs(
@@ -317,6 +491,7 @@ export async function applyDefaultQuotaToClubs(
   }
 
   const policy = await getQuotaPolicy(db, coreAdmin);
+  const effectiveDefaultBytes = policy.defaultQuotaBytes ?? DEFAULT_QUOTA_BYTES;
   const explicitUnlimitedSet = new Set(policy.explicitUnlimitedClubIds);
 
   let targetIds: string[];
@@ -350,7 +525,7 @@ export async function applyDefaultQuotaToClubs(
     }
 
     await coreAdmin.storageQuota.setClubQuota(clubId, {
-      quotaBytes: policy.defaultQuotaBytes,
+      quotaBytes: effectiveDefaultBytes,
       softLimitPercent: policy.defaultSoftLimitPercent,
     });
     appliedClubIds.push(clubId);
@@ -360,23 +535,24 @@ export async function applyDefaultQuotaToClubs(
     appliedClubIds,
     skippedAlreadyConfigured,
     skippedExplicitUnlimited,
-    defaultQuotaBytes: policy.defaultQuotaBytes,
+    defaultQuotaBytes: effectiveDefaultBytes,
     defaultSoftLimitPercent: policy.defaultSoftLimitPercent,
   };
 }
 
 /**
- * Exakter Verbrauchsabgleich über `driver.listObjects({ nodeId, prefix: 'clubs/<clubId>/' })`
- * mit vollständiger Paginierung bis `isTruncated === false`.
+ * Exakter, paginierter Verbrauchsabgleich über `driver.listObjects` für
+ * `clubs/<clubId>/` bzw. `users/<userUuid>/`.
  */
-export async function reconcileClubStorageUsage(params: {
-  clubId: string;
+export async function reconcileScopeStorageUsage(params: {
+  scopeType: StorageOwnerScopeType;
+  targetId: string;
   nodeIdOverride?: string;
   db: PluginDbScope;
   router: StorageDriverRouter;
   coreAdmin: PluginCoreAdminScope;
-}): Promise<ReconcileClubUsageResult> {
-  const { clubId, nodeIdOverride, db, router, coreAdmin } = params;
+}): Promise<ReconcileScopeUsageResult> {
+  const { scopeType, targetId, nodeIdOverride, db, router, coreAdmin } = params;
 
   if (!coreAdmin.storageQuota) {
     throw new StorageValidationError(
@@ -386,12 +562,26 @@ export async function reconcileClubStorageUsage(params: {
     );
   }
 
-  const existingStorage = await coreAdmin.storageQuota.getClubStorage(clubId);
-  const rawNodeId =
-    nodeIdOverride ??
-    existingStorage?.nodeId ??
-    (coreAdmin.storageNodes ? await coreAdmin.storageNodes.getClubNode(clubId) : null) ??
-    'default';
+  if (scopeType === 'user' && !coreAdmin.storageQuota.reconcileUserUsage) {
+    throw new StorageValidationError(
+      'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.reconcileUserUsage` nicht.',
+      'CORE_FEATURE_UNAVAILABLE',
+      501
+    );
+  }
+
+  const ownerScope = formatOwnerScope(scopeType, targetId);
+  const existingStorage =
+    scopeType === 'user'
+      ? await coreAdmin.storageQuota.getUserStorage?.(targetId)
+      : await coreAdmin.storageQuota.getClubStorage(targetId);
+
+  const coreNodeId =
+    scopeType === 'user'
+      ? await coreAdmin.storageNodes?.getUserNode?.(targetId)
+      : await coreAdmin.storageNodes?.getClubNode(targetId);
+
+  const rawNodeId = nodeIdOverride ?? existingStorage?.nodeId ?? coreNodeId ?? 'default';
 
   let resolvedQualifiedNodeId: string | null = null;
   let objectsCounted = 0;
@@ -400,7 +590,7 @@ export async function reconcileClubStorageUsage(params: {
   try {
     const target = await router.resolveDriverAndNode(rawNodeId);
     resolvedQualifiedNodeId = target.qualifiedNodeId;
-    const prefix = `clubs/${clubId}/`;
+    const prefix = objectPrefixForScope(scopeType, targetId);
 
     let cursor: string | undefined = undefined;
     let guard = 0;
@@ -424,20 +614,27 @@ export async function reconcileClubStorageUsage(params: {
       cursor = page.nextCursor;
     }
 
-    const updated = await coreAdmin.storageQuota.reconcileClubUsage(clubId, exactUsedBytes);
+    const updated =
+      scopeType === 'user'
+        ? (await coreAdmin.storageQuota.reconcileUserUsage!(targetId, exactUsedBytes)) ?? null
+        : await coreAdmin.storageQuota.reconcileClubUsage(targetId, exactUsedBytes);
 
     await recordJobRun(db, {
       jobType: 'RECONCILE',
-      clubId,
+      ownerScope,
+      clubId: scopeType === 'club' ? targetId : null,
       sourceQualifiedNodeId: target.qualifiedNodeId,
       status: 'SUCCEEDED',
       objectsProcessed: objectsCounted,
       bytesProcessed: exactUsedBytes,
-      summary: `Verbrauchsabgleich abgeschlossen: ${objectsCounted} Objekte (${exactUsedBytes} Bytes) auf ${target.qualifiedNodeId}.`,
+      summary: `Verbrauchsabgleich (${ownerScope}) abgeschlossen: ${objectsCounted} Objekte (${exactUsedBytes} Bytes) auf ${target.qualifiedNodeId}.`,
     });
 
     return {
-      clubId,
+      scopeType,
+      targetId,
+      ownerScope,
+      ...(scopeType === 'club' ? { clubId: targetId } : { userUuid: targetId }),
       qualifiedNodeId: target.qualifiedNodeId,
       driverId: target.driverId,
       nodeId: target.nodeId,
@@ -450,37 +647,84 @@ export async function reconcileClubStorageUsage(params: {
     const message = err instanceof Error ? err.message : 'Verbrauchsabgleich fehlgeschlagen.';
     await recordJobRun(db, {
       jobType: 'RECONCILE',
-      clubId,
+      ownerScope,
+      clubId: scopeType === 'club' ? targetId : null,
       sourceQualifiedNodeId: resolvedQualifiedNodeId ?? rawNodeId,
       status: 'FAILED',
       objectsProcessed: objectsCounted,
       bytesProcessed: exactUsedBytes,
-      summary: `Verbrauchsabgleich fehlgeschlagen: ${message}`,
+      summary: `Verbrauchsabgleich (${ownerScope}) fehlgeschlagen: ${message}`,
     });
     throw err;
   }
 }
 
-/**
- * Verifizierte Club-Migration zwischen beliebigen Nodes — sowohl innerhalb desselben Drivers
- * als auch über zwei unterschiedliche `StorageDriverAdapter` (Cross-Driver-Migration).
- */
-export async function migrateClubBetweenNodes(params: {
+export async function reconcileClubStorageUsage(params: {
   clubId: string;
+  nodeIdOverride?: string;
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+  coreAdmin: PluginCoreAdminScope;
+}): Promise<ReconcileClubUsageResult> {
+  const result = await reconcileScopeStorageUsage({
+    scopeType: 'club',
+    targetId: params.clubId,
+    nodeIdOverride: params.nodeIdOverride,
+    db: params.db,
+    router: params.router,
+    coreAdmin: params.coreAdmin,
+  });
+  return { ...result, clubId: params.clubId };
+}
+
+export async function reconcileUserStorageUsage(params: {
+  userUuid: string;
+  nodeIdOverride?: string;
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+  coreAdmin: PluginCoreAdminScope;
+}): Promise<ReconcileUserUsageResult> {
+  const result = await reconcileScopeStorageUsage({
+    scopeType: 'user',
+    targetId: params.userUuid,
+    nodeIdOverride: params.nodeIdOverride,
+    db: params.db,
+    router: params.router,
+    coreAdmin: params.coreAdmin,
+  });
+  return { ...result, userUuid: params.userUuid };
+}
+
+/**
+ * Verifizierte Scope-Migration zwischen beliebigen Nodes (Club oder Benutzer),
+ * sowohl innerhalb desselben Drivers als auch über unterschiedliche Driver (Cross-Driver).
+ */
+export async function migrateScopeBetweenNodes(params: {
+  scopeType: StorageOwnerScopeType;
+  targetId: string;
   targetQualifiedNodeId: string;
   cleanupDelayMinutes?: number;
   db: PluginDbScope;
   router: StorageDriverRouter;
   coreAdmin: PluginCoreAdminScope;
-}): Promise<MigrateClubNodeResult> {
-  const { clubId, targetQualifiedNodeId, db, router, coreAdmin } = params;
+}): Promise<MigrateScopeNodeResult> {
+  const { scopeType, targetId, targetQualifiedNodeId, db, router, coreAdmin } = params;
   const cleanupDelayMinutes = params.cleanupDelayMinutes ?? 60;
+  const ownerScope = formatOwnerScope(scopeType, targetId);
 
   if (!coreAdmin.storageNodes) {
     throw new StorageValidationError(
       'Capability `core:storage-nodes-manage` ist nicht freigegeben.',
       'CAPABILITY_REQUIRED',
       403
+    );
+  }
+
+  if (scopeType === 'user' && !coreAdmin.storageNodes.assignUserNode) {
+    throw new StorageValidationError(
+      'Die laufende SidelineOS-Core-Version unterstützt `storageNodes.assignUserNode` nicht.',
+      'CORE_FEATURE_UNAVAILABLE',
+      501
     );
   }
 
@@ -510,16 +754,22 @@ export async function migrateClubBetweenNodes(params: {
   }
 
   // 2) Quell-Node ermitteln
-  const rawSourceNodeId =
-    (await coreAdmin.storageNodes.getClubNode(clubId)) ??
-    (coreAdmin.storageQuota ? (await coreAdmin.storageQuota.getClubStorage(clubId))?.nodeId : null) ??
-    'default';
+  const coreNodeId =
+    scopeType === 'user'
+      ? await coreAdmin.storageNodes.getUserNode?.(targetId)
+      : await coreAdmin.storageNodes.getClubNode(targetId);
 
+  const coreStorageNodeId =
+    scopeType === 'user'
+      ? (await coreAdmin.storageQuota?.getUserStorage?.(targetId))?.nodeId
+      : (await coreAdmin.storageQuota?.getClubStorage(targetId))?.nodeId;
+
+  const rawSourceNodeId = coreNodeId ?? coreStorageNodeId ?? 'default';
   const sourceTarget = await router.resolveDriverAndNode(rawSourceNodeId);
 
   if (sourceTarget.qualifiedNodeId === targetTarget.qualifiedNodeId) {
     throw new StorageValidationError(
-      `Verein '${clubId}' liegt bereits auf Node '${targetTarget.qualifiedNodeId}'.`,
+      `${scopeDisplayLabel(scopeType, targetId)} liegt bereits auf Node '${targetTarget.qualifiedNodeId}'.`,
       'SAME_NODE_MIGRATION',
       400
     );
@@ -530,7 +780,7 @@ export async function migrateClubBetweenNodes(params: {
   const migratedSourceKeys: string[] = [];
 
   try {
-    const prefix = `clubs/${clubId}/`;
+    const prefix = objectPrefixForScope(scopeType, targetId);
     const sourceKeys: Array<{ key: string; size: number; etag?: string; contentType?: string }> = [];
 
     let cursor: string | undefined = undefined;
@@ -635,14 +885,17 @@ export async function migrateClubBetweenNodes(params: {
     }
 
     // 4) Nach 100 % verifizierter Übertragung atomar im Core umschalten
-    let updatedStorage = await coreAdmin.storageNodes.assignClubNode(
-      clubId,
-      targetTarget.qualifiedNodeId
-    );
+    let updatedStorage =
+      scopeType === 'user'
+        ? await coreAdmin.storageNodes.assignUserNode!(targetId, targetTarget.qualifiedNodeId)
+        : await coreAdmin.storageNodes.assignClubNode(targetId, targetTarget.qualifiedNodeId);
 
     // 5) Verbrauch synchronisieren
     if (coreAdmin.storageQuota) {
-      const reconciled = await coreAdmin.storageQuota.reconcileClubUsage(clubId, bytesMigrated);
+      const reconciled =
+        scopeType === 'user'
+          ? await coreAdmin.storageQuota.reconcileUserUsage?.(targetId, bytesMigrated)
+          : await coreAdmin.storageQuota.reconcileClubUsage(targetId, bytesMigrated);
       if (reconciled) {
         updatedStorage = reconciled;
       }
@@ -662,17 +915,21 @@ export async function migrateClubBetweenNodes(params: {
 
     await recordJobRun(db, {
       jobType: 'MIGRATE',
-      clubId,
+      ownerScope,
+      clubId: scopeType === 'club' ? targetId : null,
       sourceQualifiedNodeId: sourceTarget.qualifiedNodeId,
       targetQualifiedNodeId: targetTarget.qualifiedNodeId,
       status: 'SUCCEEDED',
       objectsProcessed: objectsMigrated,
       bytesProcessed: bytesMigrated,
-      summary: `${crossDriver ? 'Cross-Driver-Migration' : 'Node-Migration'} verifiziert abgeschlossen: ${objectsMigrated} Objekte (${bytesMigrated} Bytes) von ${sourceTarget.qualifiedNodeId} nach ${targetTarget.qualifiedNodeId}.`,
+      summary: `${crossDriver ? 'Cross-Driver-Migration' : 'Node-Migration'} (${ownerScope}) verifiziert abgeschlossen: ${objectsMigrated} Objekte (${bytesMigrated} Bytes) von ${sourceTarget.qualifiedNodeId} nach ${targetTarget.qualifiedNodeId}.`,
     });
 
     return {
-      clubId,
+      scopeType,
+      targetId,
+      ownerScope,
+      ...(scopeType === 'club' ? { clubId: targetId } : { userUuid: targetId }),
       sourceQualifiedNodeId: sourceTarget.qualifiedNodeId,
       targetQualifiedNodeId: targetTarget.qualifiedNodeId,
       sourceDriverId: sourceTarget.driverId,
@@ -688,16 +945,57 @@ export async function migrateClubBetweenNodes(params: {
     const message = err instanceof Error ? err.message : 'Migration fehlgeschlagen.';
     await recordJobRun(db, {
       jobType: 'MIGRATE',
-      clubId,
+      ownerScope,
+      clubId: scopeType === 'club' ? targetId : null,
       sourceQualifiedNodeId: sourceTarget.qualifiedNodeId,
       targetQualifiedNodeId: targetTarget.qualifiedNodeId,
       status: 'FAILED',
       objectsProcessed: objectsMigrated,
       bytesProcessed: bytesMigrated,
-      summary: `Migration abgebrochen (${sourceTarget.qualifiedNodeId} -> ${targetTarget.qualifiedNodeId}): ${message}`,
+      summary: `Migration (${ownerScope}) abgebrochen (${sourceTarget.qualifiedNodeId} -> ${targetTarget.qualifiedNodeId}): ${message}`,
     });
     throw err;
   }
+}
+
+export async function migrateClubBetweenNodes(params: {
+  clubId: string;
+  targetQualifiedNodeId: string;
+  cleanupDelayMinutes?: number;
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+  coreAdmin: PluginCoreAdminScope;
+}): Promise<MigrateClubNodeResult> {
+  const result = await migrateScopeBetweenNodes({
+    scopeType: 'club',
+    targetId: params.clubId,
+    targetQualifiedNodeId: params.targetQualifiedNodeId,
+    cleanupDelayMinutes: params.cleanupDelayMinutes,
+    db: params.db,
+    router: params.router,
+    coreAdmin: params.coreAdmin,
+  });
+  return { ...result, clubId: params.clubId };
+}
+
+export async function migrateUserBetweenNodes(params: {
+  userUuid: string;
+  targetQualifiedNodeId: string;
+  cleanupDelayMinutes?: number;
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+  coreAdmin: PluginCoreAdminScope;
+}): Promise<MigrateUserNodeResult> {
+  const result = await migrateScopeBetweenNodes({
+    scopeType: 'user',
+    targetId: params.userUuid,
+    targetQualifiedNodeId: params.targetQualifiedNodeId,
+    cleanupDelayMinutes: params.cleanupDelayMinutes,
+    db: params.db,
+    router: params.router,
+    coreAdmin: params.coreAdmin,
+  });
+  return { ...result, userUuid: params.userUuid };
 }
 
 export async function listCleanupQueue(

@@ -16,14 +16,32 @@ function computeMd5Etag(buf) {
 }
 
 function createTestDb() {
+  const now = new Date().toISOString();
   const state = {
-    policy: {
-      id: 1,
-      default_quota_bytes: 25 * BYTES_PER_GIB,
-      default_soft_limit_percent: 90,
-      default_qualified_node_id: null,
-      updated_at: new Date().toISOString(),
-    },
+    policies: new Map([
+      [
+        'club',
+        {
+          id: 1,
+          scope_type: 'club',
+          default_quota_bytes: 25 * BYTES_PER_GIB,
+          default_soft_limit_percent: 90,
+          default_qualified_node_id: null,
+          updated_at: now,
+        },
+      ],
+      [
+        'user',
+        {
+          id: 2,
+          scope_type: 'user',
+          default_quota_bytes: 0,
+          default_soft_limit_percent: 90,
+          default_qualified_node_id: null,
+          updated_at: now,
+        },
+      ],
+    ]),
     overrides: new Map(),
     cleanupQueue: [],
     jobs: [],
@@ -38,38 +56,49 @@ function createTestDb() {
       const norm = sql.replace(/\s+/g, ' ').trim().toUpperCase();
 
       if (norm.startsWith('SELECT DEFAULT_QUALIFIED_NODE_ID FROM STORAGE_QUOTA_POLICIES')) {
+        const clubPolicy = state.policies.get('club');
         return {
-          rows: [{ default_qualified_node_id: state.policy.default_qualified_node_id }],
+          rows: [{ default_qualified_node_id: clubPolicy?.default_qualified_node_id ?? null }],
           rowCount: 1,
         };
       }
 
-      if (norm.startsWith('SELECT ID, DEFAULT_QUOTA_BYTES')) {
-        return { rows: [{ ...state.policy }], rowCount: 1 };
+      if (norm.startsWith('SELECT ID, SCOPE_TYPE, DEFAULT_QUOTA_BYTES')) {
+        const scopeType = String(params[0] ?? 'club');
+        const policy = state.policies.get(scopeType);
+        return policy ? { rows: [{ ...policy }], rowCount: 1 } : { rows: [], rowCount: 0 };
       }
 
       if (norm.startsWith('INSERT INTO STORAGE_QUOTA_POLICIES')) {
-        state.policy = {
-          id: 1,
-          default_quota_bytes: Number(params[0]),
-          default_soft_limit_percent: Number(params[1]),
-          default_qualified_node_id: params[2] ?? null,
-          updated_at: String(params[3] ?? new Date().toISOString()),
+        const id = Number(params[0]);
+        const scopeType = String(params[1]);
+        const defaultQuotaBytes =
+          params[2] === null || params[2] === undefined ? null : Number(params[2]);
+        const policy = {
+          id,
+          scope_type: scopeType,
+          default_quota_bytes: defaultQuotaBytes,
+          default_soft_limit_percent: Number(params[3]),
+          default_qualified_node_id: params[4] ?? null,
+          updated_at: String(params[5] ?? new Date().toISOString()),
         };
+        state.policies.set(scopeType, policy);
         return { rows: [], rowCount: 1 };
       }
 
-      if (norm.startsWith('SELECT CLUB_ID, EXPLICIT_UNLIMITED FROM CLUB_QUOTA_OVERRIDES')) {
+      if (norm.startsWith('SELECT OWNER_SCOPE, EXPLICIT_UNLIMITED FROM SCOPE_QUOTA_OVERRIDES')) {
+        const likePattern = params[0] ? String(params[0]) : null;
+        const prefix = likePattern && likePattern.endsWith('%') ? likePattern.slice(0, -1) : null;
         const rows = Array.from(state.overrides.values())
-          .filter((r) => r.explicit_unlimited)
-          .sort((a, b) => a.club_id.localeCompare(b.club_id));
+          .filter((r) => r.explicit_unlimited && (!prefix || r.owner_scope.startsWith(prefix)))
+          .sort((a, b) => a.owner_scope.localeCompare(b.owner_scope));
         return { rows, rowCount: rows.length };
       }
 
-      if (norm.startsWith('INSERT INTO CLUB_QUOTA_OVERRIDES')) {
-        const clubId = String(params[0]);
-        state.overrides.set(clubId, {
-          club_id: clubId,
+      if (norm.startsWith('INSERT INTO SCOPE_QUOTA_OVERRIDES')) {
+        const ownerScope = String(params[0]);
+        state.overrides.set(ownerScope, {
+          owner_scope: ownerScope,
           explicit_unlimited: Boolean(params[1]),
           updated_at: String(params[2] ?? new Date().toISOString()),
         });
@@ -166,13 +195,14 @@ function createTestDb() {
         const job = {
           id: state.nextJobId++,
           job_type: params[0],
-          club_id: params[1] ?? null,
-          source_qualified_node_id: params[2] ?? null,
-          target_qualified_node_id: params[3] ?? null,
-          status: params[4],
-          objects_processed: Number(params[5] ?? 0),
-          bytes_processed: Number(params[6] ?? 0),
-          summary: String(params[7] ?? ''),
+          owner_scope: params[1] ?? null,
+          club_id: params[2] ?? null,
+          source_qualified_node_id: params[3] ?? null,
+          target_qualified_node_id: params[4] ?? null,
+          status: params[5],
+          objects_processed: Number(params[6] ?? 0),
+          bytes_processed: Number(params[7] ?? 0),
+          summary: String(params[8] ?? ''),
           created_at: new Date().toISOString(),
         };
         state.jobs.unshift(job);
@@ -317,10 +347,16 @@ function createMockDriver({
   return adapter;
 }
 
-function createCoreAdminMock(initialClubs = [], drivers = []) {
+function createCoreAdminMock(initialClubs = [], drivers = [], initialUsers = []) {
   const clubMap = new Map();
   for (const club of initialClubs) {
     clubMap.set(club.id, { ...club, speicher: { ...club.speicher } });
+  }
+
+  const userMap = new Map();
+  for (const user of initialUsers) {
+    const key = user.uuid ?? user.userUuid;
+    userMap.set(key, { ...user, uuid: key, speicher: { ...user.speicher } });
   }
 
   let defaultQuota = {
@@ -328,20 +364,31 @@ function createCoreAdminMock(initialClubs = [], drivers = []) {
     defaultSoftLimitPercent: 90,
     defaultNodeId: 'default',
   };
+  let defaultUserQuota = {
+    defaultQuotaBytes: 0,
+    defaultSoftLimitPercent: 90,
+    defaultNodeId: 'default',
+  };
   const setDefaultCalls = [];
+  const setDefaultUserCalls = [];
   const assignNodeCalls = [];
+  const assignUserNodeCalls = [];
   const reconcileCalls = [];
+  const reconcileUserCalls = [];
 
   const recalc = (speicher) => {
     const auslastungProzent =
       speicher.quotaBytes !== null && speicher.quotaBytes > 0
         ? Number(((speicher.usedBytes / speicher.quotaBytes) * 100).toFixed(2))
         : null;
+    const isZeroDisabled = speicher.quotaBytes === 0;
     return {
       ...speicher,
       auslastungProzent,
-      softLimitErreicht: auslastungProzent !== null && auslastungProzent >= speicher.softLimitPercent,
-      hardLimitErreicht: auslastungProzent !== null && auslastungProzent >= 100,
+      softLimitErreicht:
+        isZeroDisabled || (auslastungProzent !== null && auslastungProzent >= speicher.softLimitPercent),
+      hardLimitErreicht:
+        isZeroDisabled || (auslastungProzent !== null && auslastungProzent >= 100),
     };
   };
 
@@ -388,6 +435,41 @@ function createCoreAdminMock(initialClubs = [], drivers = []) {
         defaultQuota = { ...params };
         return { ...defaultQuota };
       },
+      async listUserStorages() {
+        return Array.from(userMap.values()).map((u) => ({
+          ...u,
+          speicher: { ...recalc(u.speicher) },
+        }));
+      },
+      async getUserStorage(userUuid) {
+        const u = userMap.get(userUuid);
+        return u ? { ...recalc(u.speicher) } : null;
+      },
+      async setUserQuota(userUuid, { quotaBytes, softLimitPercent }) {
+        const u = userMap.get(userUuid);
+        if (!u) return null;
+        u.speicher = recalc({
+          ...u.speicher,
+          quotaBytes,
+          softLimitPercent: softLimitPercent ?? u.speicher.softLimitPercent,
+        });
+        return { ...u.speicher };
+      },
+      async reconcileUserUsage(userUuid, exactUsedBytes) {
+        reconcileUserCalls.push({ userUuid, exactUsedBytes });
+        const u = userMap.get(userUuid);
+        if (!u) return null;
+        u.speicher = recalc({ ...u.speicher, usedBytes: exactUsedBytes });
+        return { ...u.speicher };
+      },
+      async getDefaultUserQuota() {
+        return { ...defaultUserQuota };
+      },
+      async setDefaultUserQuota(params) {
+        setDefaultUserCalls.push({ ...params });
+        defaultUserQuota = { ...params };
+        return { ...defaultUserQuota };
+      },
     },
     storageNodes: {
       async getClubNode(clubId) {
@@ -399,6 +481,16 @@ function createCoreAdminMock(initialClubs = [], drivers = []) {
         if (!c) return null;
         c.speicher = recalc({ ...c.speicher, nodeId });
         return { ...c.speicher };
+      },
+      async getUserNode(userUuid) {
+        return userMap.get(userUuid)?.speicher.nodeId ?? null;
+      },
+      async assignUserNode(userUuid, nodeId) {
+        assignUserNodeCalls.push({ userUuid, nodeId });
+        const u = userMap.get(userUuid);
+        if (!u) return null;
+        u.speicher = recalc({ ...u.speicher, nodeId });
+        return { ...u.speicher };
       },
     },
     storageDrivers: {
@@ -415,7 +507,17 @@ function createCoreAdminMock(initialClubs = [], drivers = []) {
     },
   };
 
-  return { coreAdmin, clubMap, setDefaultCalls, assignNodeCalls, reconcileCalls };
+  return {
+    coreAdmin,
+    clubMap,
+    userMap,
+    setDefaultCalls,
+    setDefaultUserCalls,
+    assignNodeCalls,
+    assignUserNodeCalls,
+    reconcileCalls,
+    reconcileUserCalls,
+  };
 }
 
 function createCtx({
@@ -478,7 +580,7 @@ function parseUstarEntries(tarGzBuffer) {
 }
 
 describe('SidelineOS-storage Plugin Testsuite', () => {
-  it('1. validiert Manifest, SQL-Migration 001_storage_schema.sql und gebaute Bundles', async () => {
+  it('1. validiert Manifest, SQL-Migrationen (001 + 002) und gebaute Bundles', async () => {
     const manifestRaw = await fs.readFile(path.join(ROOT_DIR, 'plugin.json'), 'utf8');
     const manifest = JSON.parse(manifestRaw);
 
@@ -505,14 +607,17 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
     assert.equal(manifest.navigation.settingsPanels[1].group, 'Infrastruktur');
     assert.equal(manifest.navigation.settingsPanels[1].routeSegment, 'storage-quotas');
 
-    const sql = await fs.readFile(
-      path.join(ROOT_DIR, 'migrations/001_storage_schema.sql'),
-      'utf8'
-    );
-    assert.match(sql, /CREATE TABLE IF NOT EXISTS storage_quota_policies/);
-    assert.match(sql, /CREATE TABLE IF NOT EXISTS club_quota_overrides/);
-    assert.match(sql, /CREATE TABLE IF NOT EXISTS cleanup_queue/);
-    assert.match(sql, /CREATE TABLE IF NOT EXISTS storage_job_runs/);
+    const [sql001, sql002] = await Promise.all([
+      fs.readFile(path.join(ROOT_DIR, 'migrations/001_storage_schema.sql'), 'utf8'),
+      fs.readFile(path.join(ROOT_DIR, 'migrations/002_scope_quotas.sql'), 'utf8'),
+    ]);
+    assert.match(sql001, /CREATE TABLE IF NOT EXISTS storage_quota_policies/);
+    assert.match(sql001, /CREATE TABLE IF NOT EXISTS club_quota_overrides/);
+    assert.match(sql001, /CREATE TABLE IF NOT EXISTS cleanup_queue/);
+    assert.match(sql001, /CREATE TABLE IF NOT EXISTS storage_job_runs/);
+    assert.match(sql002, /CREATE TABLE IF NOT EXISTS scope_quota_overrides/);
+    assert.match(sql002, /ADD COLUMN IF NOT EXISTS scope_type/);
+    assert.match(sql002, /ADD COLUMN IF NOT EXISTS owner_scope/);
 
     const [serverJs, clientJs, clientCss] = await Promise.all([
       fs.readFile(path.join(ROOT_DIR, 'dist/server.js'), 'utf8'),
@@ -522,7 +627,8 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
 
     assert.ok(serverJs.length > 500);
     assert.ok(clientJs.length > 500);
-    assert.match(clientCss, /\.sideline-storage-root/);
+    assert.match(clientCss, /\[data-sl-plugin="?storage"?\]/);
+    assert.doesNotMatch(clientCss, /@layer\s+base\s*\{/);
     assert.doesNotMatch(serverJs, /@aws-sdk/);
   });
 
@@ -608,9 +714,9 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
     const plugin = createStorageBackendPlugin();
     const db = createTestDb();
 
-    // club-unlimited als explicitUnlimited markieren
-    db.state.overrides.set('club-unlimited', {
-      club_id: 'club-unlimited',
+    // club-unlimited als explicitUnlimited markieren (generischer owner_scope)
+    db.state.overrides.set('club:club-unlimited', {
+      owner_scope: 'club:club-unlimited',
       explicit_unlimited: true,
       updated_at: new Date().toISOString(),
     });
@@ -772,7 +878,7 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
     assert.equal(res.status, 200);
     assert.equal(res.body.explicitUnlimited, true);
     assert.equal(clubMap.get('club-alpha').speicher.quotaBytes, null);
-    assert.equal(db.state.overrides.get('club-alpha').explicit_unlimited, true);
+    assert.equal(db.state.overrides.get('club:club-alpha').explicit_unlimited, true);
   });
 
   it('5. routet StorageProviderAdapter auf registrierte StorageDriverAdapter inkl. Cleanup-Fallback & processCleanupQueue', async () => {
@@ -1094,6 +1200,10 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
       entries['migrations/001_storage_schema.sql'],
       'migrations/001_storage_schema.sql fehlt im Archiv'
     );
+    assert.ok(
+      entries['migrations/002_scope_quotas.sql'],
+      'migrations/002_scope_quotas.sql fehlt im Archiv'
+    );
   });
 
   it('9. normalisiert verschachtelte Core-Antworten (/api/v2/admin/system/clubs-storage mit speicher-Objekt)', async () => {
@@ -1169,6 +1279,354 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+  it('10. erzwingt Tailwind CSS v4 Plugin-Scoping ([data-sl-plugin="storage"]) ohne Core-Token-Leaks', async () => {
+    const clientCss = await fs.readFile(path.join(ROOT_DIR, 'dist/client.css'), 'utf8');
+
+    assert.match(clientCss, /\[data-sl-plugin="?storage"?\]/);
+    assert.doesNotMatch(clientCss, /@layer\s+base\s*\{/);
+    assert.doesNotMatch(clientCss, /:root\s*\{[^}]*--sl-/);
+    assert.match(clientCss, /var\(--sl-bg-surface\)/);
+    assert.match(clientCss, /var\(--sl-accent\)/);
+  });
+
+  it('11. verwaltet globale Benutzer-Standard-Quota-Policy (0 MB Standard -> 500 MiB -> Unbegrenzt -> 0 MB)', async () => {
+    const { createStorageBackendPlugin } = await import(SERVER_BUNDLE_URL);
+    const plugin = createStorageBackendPlugin();
+    const db = createTestDb();
+    const { coreAdmin, setDefaultUserCalls } = createCoreAdminMock();
+    const ctx = createCtx({ db, coreAdmin, manifest: plugin.manifest });
+
+    // Initialwert laut Migration 002: 0 Bytes (deaktiviert)
+    let res = await plugin.handleRequest(
+      { method: 'GET', path: '/user-quota-policy', scope: 'system', params: {}, query: {}, body: null },
+      ctx
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.defaultQuotaBytes, 0);
+    assert.equal(res.body.defaultSoftLimitPercent, 90);
+
+    // Auf 500 MiB anheben
+    res = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: '/user-quota-policy',
+        scope: 'system',
+        params: {},
+        query: {},
+        body: { defaultQuotaMiB: 500, defaultSoftLimitPercent: 85, defaultQualifiedNodeId: 's3:garage-eu-1' },
+      },
+      ctx
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.defaultQuotaBytes, 500 * BYTES_PER_MIB);
+    assert.equal(res.body.defaultSoftLimitPercent, 85);
+    assert.equal(res.body.coreSynced, true);
+    assert.equal(setDefaultUserCalls.length, 1);
+    assert.equal(setDefaultUserCalls[0].defaultQuotaBytes, 500 * BYTES_PER_MIB);
+
+    // Auf bewusst unbegrenzt (null) setzen
+    res = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: '/user-quota-policy',
+        scope: 'system',
+        params: {},
+        query: {},
+        body: { defaultQuotaBytes: null, defaultSoftLimitPercent: 90 },
+      },
+      ctx
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.defaultQuotaBytes, null);
+    assert.equal(setDefaultUserCalls[1].defaultQuotaBytes, null);
+
+    // Wieder auf 0 Bytes (gesperrt) setzen
+    res = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: '/user-quota-policy',
+        scope: 'system',
+        params: {},
+        query: {},
+        body: { defaultQuotaBytes: 0, defaultSoftLimitPercent: 90 },
+      },
+      ctx
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.defaultQuotaBytes, 0);
+    assert.equal(setDefaultUserCalls[2].defaultQuotaBytes, 0);
+  });
+
+  it('12. verwaltet Benutzer-Speicherpools (Liste, UUID-Validierung, 0/MiB/Unbegrenzt, Node-Zuweisung & paginiertes Reconcile)', async () => {
+    const { createStorageBackendPlugin } = await import(SERVER_BUNDLE_URL);
+    const userUuid = '11111111-1111-4111-8111-111111111111';
+    const otherUuid = '22222222-2222-4222-8222-222222222222';
+
+    const s3Driver = createMockDriver({
+      driverId: 's3',
+      pageSize: 2,
+      nodes: [
+        {
+          driverId: 's3',
+          nodeId: 'garage-eu-1',
+          qualifiedNodeId: 's3:garage-eu-1',
+          label: 'Garage EU 1',
+          status: 'ACTIVE',
+          isDefault: true,
+        },
+        {
+          driverId: 's3',
+          nodeId: 'r2-archive',
+          qualifiedNodeId: 's3:r2-archive',
+          label: 'R2 Archive',
+          status: 'ACTIVE',
+          isDefault: false,
+        },
+      ],
+    });
+
+    const userSizes = [1000, 2500, 500];
+    userSizes.forEach((size, idx) => {
+      s3Driver.putRaw('garage-eu-1', `users/${userUuid}/clip-${idx}.mp4`, Buffer.alloc(size, idx + 1));
+    });
+    // Fremde Scopes dürfen nicht mitgezählt werden
+    s3Driver.putRaw('garage-eu-1', `users/${otherUuid}/other.mp4`, Buffer.alloc(99999, 7));
+    s3Driver.putRaw('garage-eu-1', 'clubs/club-1/team.mp4', Buffer.alloc(88888, 8));
+
+    const db = createTestDb();
+    const { coreAdmin, userMap, assignUserNodeCalls, reconcileUserCalls } = createCoreAdminMock(
+      [],
+      [s3Driver],
+      [
+        {
+          uuid: userUuid,
+          benutzername: 'coach.anna',
+          vollerName: 'Anna Trainerin',
+          email: 'anna@example.org',
+          speicher: { nodeId: 's3:garage-eu-1', quotaBytes: 0, usedBytes: 0, softLimitPercent: 90 },
+        },
+      ]
+    );
+
+    const plugin = createStorageBackendPlugin();
+    const ctx = createCtx({ db, coreAdmin, manifest: plugin.manifest });
+
+    // Ungültige UUID wird mit 400 INVALID_USER_UUID abgewiesen
+    const badUuidRes = await plugin.handleRequest(
+      {
+        method: 'GET',
+        path: '/users/not-a-uuid/storage',
+        scope: 'system',
+        params: {},
+        query: {},
+        body: null,
+      },
+      ctx
+    );
+    assert.equal(badUuidRes.status, 400);
+    assert.equal(badUuidRes.body.code, 'INVALID_USER_UUID');
+
+    // GET /users liefert Benutzerliste + explicitUnlimited-Markierung
+    let res = await plugin.handleRequest(
+      { method: 'GET', path: '/users', scope: 'system', params: {}, query: {}, body: null },
+      ctx
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.users.length, 1);
+    assert.equal(res.body.users[0].uuid, userUuid);
+    assert.equal(res.body.users[0].quotaBytes, 0);
+
+    // PUT /users/:uuid/quota auf 250 MiB
+    res = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: `/users/${userUuid}/quota`,
+        scope: 'system',
+        params: {},
+        query: {},
+        body: { quotaMiB: 250, softLimitPercent: 85 },
+      },
+      ctx
+    );
+    assert.equal(res.status, 200);
+    assert.equal(userMap.get(userUuid).speicher.quotaBytes, 250 * BYTES_PER_MIB);
+
+    // PUT /users/:uuid/quota auf explicitUnlimited
+    res = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: `/users/${userUuid}/quota`,
+        scope: 'system',
+        params: {},
+        query: {},
+        body: { quotaBytes: null, softLimitPercent: 90, explicitUnlimited: true },
+      },
+      ctx
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.explicitUnlimited, true);
+    assert.equal(db.state.overrides.get(`user:${userUuid}`).explicit_unlimited, true);
+
+    // PUT /users/:uuid/quota wieder auf 0 (gesperrt) setzt explicitUnlimited zurück
+    res = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: `/users/${userUuid}/quota`,
+        scope: 'system',
+        params: {},
+        query: {},
+        body: { quotaBytes: 0, softLimitPercent: 90 },
+      },
+      ctx
+    );
+    assert.equal(res.status, 200);
+    assert.equal(userMap.get(userUuid).speicher.quotaBytes, 0);
+    assert.equal(db.state.overrides.get(`user:${userUuid}`).explicit_unlimited, false);
+
+    // POST /users/:uuid/reconcile zählt exakt 3 Objekte unter users/<uuid>/
+    res = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: `/users/${userUuid}/reconcile`,
+        scope: 'system',
+        params: {},
+        query: {},
+        body: {},
+      },
+      ctx
+    );
+    const expectedBytes = userSizes.reduce((a, b) => a + b, 0);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ownerScope, `user:${userUuid}`);
+    assert.equal(res.body.objectsCounted, 3);
+    assert.equal(res.body.exactUsedBytes, expectedBytes);
+    assert.equal(reconcileUserCalls.length, 1);
+    assert.equal(reconcileUserCalls[0].exactUsedBytes, expectedBytes);
+    assert.equal(db.state.jobs[0].job_type, 'RECONCILE');
+    assert.equal(db.state.jobs[0].owner_scope, `user:${userUuid}`);
+    assert.equal(db.state.jobs[0].club_id, null);
+
+    // PUT /users/:uuid/node weist Ziel-Node direkt zu
+    res = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: `/users/${userUuid}/node`,
+        scope: 'system',
+        params: {},
+        query: {},
+        body: { qualifiedNodeId: 's3:r2-archive' },
+      },
+      ctx
+    );
+    assert.equal(res.status, 200);
+    assert.equal(assignUserNodeCalls.length, 1);
+    assert.equal(assignUserNodeCalls[0].nodeId, 's3:r2-archive');
+    assert.equal(userMap.get(userUuid).speicher.nodeId, 's3:r2-archive');
+  });
+
+  it('13. führt verifizierte Cross-Driver-Migration für Benutzer-Speicherpools durch', async () => {
+    const { createStorageBackendPlugin } = await import(SERVER_BUNDLE_URL);
+    const userUuid = '33333333-3333-4333-8333-333333333333';
+
+    const driverA = createMockDriver({
+      driverId: 'driver-a',
+      nodes: [
+        {
+          driverId: 'driver-a',
+          nodeId: 'node-1',
+          qualifiedNodeId: 'driver-a:node-1',
+          label: 'Driver A Node 1',
+          status: 'ACTIVE',
+          isDefault: true,
+        },
+      ],
+    });
+    const driverB = createMockDriver({
+      driverId: 'driver-b',
+      nodes: [
+        {
+          driverId: 'driver-b',
+          nodeId: 'node-2',
+          qualifiedNodeId: 'driver-b:node-2',
+          label: 'Driver B Node 2',
+          status: 'ACTIVE',
+          isDefault: false,
+        },
+      ],
+    });
+
+    driverA.putRaw('node-1', `users/${userUuid}/notes/drill.pdf`, 'user-drill-payload-123', 'application/pdf');
+    driverA.putRaw('node-1', `users/${userUuid}/clips/cut.mp4`, 'user-video-payload-456789', 'video/mp4');
+
+    const db = createTestDb();
+    const { coreAdmin, userMap, assignUserNodeCalls, reconcileUserCalls } = createCoreAdminMock(
+      [],
+      [driverA, driverB],
+      [
+        {
+          uuid: userUuid,
+          benutzername: 'scout.max',
+          vollerName: 'Max Scout',
+          email: 'max@example.org',
+          speicher: {
+            nodeId: 'driver-a:node-1',
+            quotaBytes: 5 * BYTES_PER_GIB,
+            usedBytes: 0,
+            softLimitPercent: 90,
+          },
+        },
+      ]
+    );
+
+    const plugin = createStorageBackendPlugin();
+    const ctx = createCtx({ db, coreAdmin, manifest: plugin.manifest });
+
+    const migRes = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: `/users/${userUuid}/migrate`,
+        scope: 'system',
+        params: {},
+        query: {},
+        body: { targetQualifiedNodeId: 'driver-b:node-2', cleanupDelayMinutes: 30 },
+      },
+      ctx
+    );
+
+    const expectedBytes =
+      Buffer.byteLength('user-drill-payload-123', 'utf8') +
+      Buffer.byteLength('user-video-payload-456789', 'utf8');
+
+    assert.equal(migRes.status, 200);
+    assert.equal(migRes.body.ownerScope, `user:${userUuid}`);
+    assert.equal(migRes.body.userUuid, userUuid);
+    assert.equal(migRes.body.crossDriver, true);
+    assert.equal(migRes.body.objectsMigrated, 2);
+    assert.equal(migRes.body.bytesMigrated, expectedBytes);
+
+    const targetPdf = await driverB.statObject({ nodeId: 'node-2', key: `users/${userUuid}/notes/drill.pdf` });
+    const targetMp4 = await driverB.statObject({ nodeId: 'node-2', key: `users/${userUuid}/clips/cut.mp4` });
+    assert.ok(targetPdf && targetMp4);
+    assert.equal(targetPdf.size + targetMp4.size, expectedBytes);
+
+    assert.equal(assignUserNodeCalls.length, 1);
+    assert.equal(assignUserNodeCalls[0].nodeId, 'driver-b:node-2');
+    assert.equal(userMap.get(userUuid).speicher.nodeId, 'driver-b:node-2');
+    assert.equal(reconcileUserCalls.length, 1);
+    assert.equal(reconcileUserCalls[0].exactUsedBytes, expectedBytes);
+
+    assert.equal(db.state.cleanupQueue.length, 2);
+    for (const item of db.state.cleanupQueue) {
+      assert.equal(item.driver_id, 'driver-a');
+      assert.equal(item.node_id, 'node-1');
+      assert.match(item.object_key, new RegExp(`^users/${userUuid}/`));
+    }
+
+    assert.equal(db.state.jobs[0].job_type, 'MIGRATE');
+    assert.equal(db.state.jobs[0].owner_scope, `user:${userUuid}`);
+    assert.equal(db.state.jobs[0].club_id, null);
+    assert.equal(db.state.jobs[0].status, 'SUCCEEDED');
   });
 });
 

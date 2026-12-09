@@ -6,11 +6,10 @@ Backend-agnostisches Basis-Speicher-, Quota-, Migrations- und Datenhandling-Syst
 
 `SidelineOS-storage` registriert sich im Core als der zentrale `storage:provider` (`StorageProviderAdapter`, `providerId: 'storage'`) und abstrahiert sämtliche übergeordneten Speicherfunktionen über beliebige konkrete Driver-Plugins (`storage:driver`, z. B. `SidelineOS-storage-s3`):
 
-- **Globale Standard-Quota-Policy:** Verwaltung von Standard-Limit (`MB` / `GB`), Soft-Limit-`%` und Standard-Node inkl. direkter Synchronisation an `ctx.coreAdmin.storageQuota.setDefaultQuota(...)` sowie Bulk-Anwendung auf unkonfigurierte Vereine (`NULL`).
-- **Club-Quota-Verwaltung:** Dauerhaft sichtbares `MB`/`GB`-Eingabefeld mit verlustfreiem Einheiten-Umschalter und sauberer Unterscheidung zwischen *Kein Limit (Standard ausstehend)* und *Bewusst unbegrenzt* (`explicitUnlimited`).
+- **Globale Standard-Quota-Policies:** Getrennte Standard-Limits für Vereine (ab Werk `25 GB`) und Benutzer (ab Werk `0 MB` = Uploads gesperrt), inklusive Soft-Limit-`%`, Standard-Node und direkter Core-Synchronisation.
+- **Generisches Scope-Quota-Modell (`club:<id>` & `user:<uuid>`):** Einheitliche Verwaltung von Vereins- und persönlichen Benutzer-Speicherpools (inkl. `0 MB`, `MB`/`GB` und *Bewusst unbegrenzt*), Inline-Node-Zuweisung, paginiertem Verbrauchsabgleich (`clubs/<id>/` & `users/<uuid>/`) und verifizierter Cross-Driver-Migration.
 - **Driver-Orchestrierung & Adressierung:** Qualifizierte Node-Adressierung (`<driverId>:<nodeId>`, z. B. `s3:garage-eu-1`) sowie Legacy-Auflösung (`default` und eindeutige unqualifizierte Node-IDs).
-- **Exakter Verbrauchsabgleich:** Backend-unabhängige, vollständig paginierte Summierung über `driver.listObjects(...)`.
-- **Verifizierte Cross-Driver-Migration:** Stream-basierte Übertragung (`readObjectStream` → `writeObjectStream` → `statObject`-Größen-/ETag-Prüfung), atomare Umschaltung (`assignClubNode`) und verzögerte Löschung der Quellobjekte.
+- **Theme-Engine-2.0-CSS-Isolation:** Gescoptes Tailwind-v4-Stylesheet unter `[data-sl-plugin="storage"]` ohne Host-Preflight und ohne `:root`-Token-Überschreibungen (Build-seitig geprüft).
 - **Zentrale Cleanup-Queue:** Driver-übergreifende Lösch-Queue mit exponentiellem Backoff (`[60, 300, 900, 3600, 21600, 86400]` Sekunden).
 
 Dieses Plugin enthält bewusst **keine konkreten Storage-Driver** (kein AWS SDK, kein Local-Disk-Driver) — konkrete Backends werden ausschließlich über separate `StorageDriverAdapter`-Plugins angebunden.
@@ -34,11 +33,10 @@ npm test
 npm run pack:plugin
 ```
 
-## Eigene `storage:driver`-Plugins entwickeln
+## Handshake-Spezifikationen
 
-Eine vollständige Spezifikation inklusive Copy-Paste-Vorlage für AI Studio, `StorageDriverAdapter`-Vertrag, Core-Manifest-Regeln und Test-Checkliste findest du unter:
-
-- [`docs/aistudio-handshakes/storage-driver-handshake.md`](docs/aistudio-handshakes/storage-driver-handshake.md)
+- **Eigene `storage:driver`-Plugins entwickeln:** [`docs/aistudio-handshakes/storage-driver-handshake.md`](docs/aistudio-handshakes/storage-driver-handshake.md)
+- **Self-Service BYO-Storage & Core-Erweiterungen (Issue #2):** [`docs/aistudio-handshakes/byo-storage-handshake.md`](docs/aistudio-handshakes/byo-storage-handshake.md)
 
 ## Lizenz
 

@@ -6,6 +6,9 @@
   --sl-bg-topbar: #0f1318;
   --sl-bg-surface: #13171d;
   --sl-bg-elevated: #1e2530;
+  --sl-bg-hover: #252e3c;
+  --sl-bg-active: #2c3748;
+  --sl-bg-overlay: rgba(0, 0, 0, 0.72);
   --sl-border: #232933;
   --sl-border-strong: #36404f;
   --sl-text-heading: #ffffff;
@@ -15,22 +18,71 @@
   --sl-accent: #f59e0b;
   --sl-accent-hover: #fbbf24;
   --sl-accent-contrast: #0b0e11;
+  --sl-accent-soft: rgba(245, 158, 11, 0.14);
+  --sl-ring-focus: rgba(245, 158, 11, 0.5);
   --sl-danger: #dc2626;
   --sl-danger-text: #fca5a5;
   --sl-success: #16a34a;
   --sl-success-text: #86efac;
+  --sl-warning: #d97706;
   --sl-warning-text: #fde68a;
+  --sl-info: #2563eb;
+  --sl-info-text: #93c5fd;
+  --sl-radius-sm: 0.375rem;
+  --sl-radius-md: 0.5rem;
+  --sl-radius-lg: 0.75rem;
+  --sl-shadow-surface: none;
+  --sl-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.4);
+  --sl-font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --sl-font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --sl-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   color-scheme: var(--sl-color-scheme, dark);
 }
 
+[data-preview-theme="light"] {
+  --sl-color-scheme: light;
+  --sl-bg-canvas: #faf7f2;
+  --sl-bg-topbar: #ffffff;
+  --sl-bg-surface: #ffffff;
+  --sl-bg-elevated: #f3ede4;
+  --sl-bg-hover: #ebe2d5;
+  --sl-bg-active: #e2d5c4;
+  --sl-bg-overlay: rgba(15, 23, 42, 0.45);
+  --sl-border: #e5ddd0;
+  --sl-border-strong: #cfc3b1;
+  --sl-text-heading: #171412;
+  --sl-text-primary: #2d2723;
+  --sl-text-muted: #655b52;
+  --sl-text-subtle: #8a7f74;
+  --sl-accent: #b45309;
+  --sl-accent-hover: #92400e;
+  --sl-accent-contrast: #ffffff;
+  --sl-accent-soft: rgba(180, 83, 9, 0.12);
+  --sl-ring-focus: rgba(180, 83, 9, 0.45);
+  --sl-danger: #dc2626;
+  --sl-danger-text: #b91c1c;
+  --sl-success: #15803d;
+  --sl-success-text: #166534;
+  --sl-warning: #d97706;
+  --sl-warning-text: #92400e;
+  --sl-info: #1d4ed8;
+  --sl-info-text: #1e40af;
+  --sl-shadow-surface: 0 1px 2px rgba(23, 20, 18, 0.04);
+  --sl-shadow-popover: 0 12px 32px rgba(23, 20, 18, 0.16);
+  color-scheme: light;
+}
+
 @theme inline {
-  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-display: var(--sl-font-display, "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif);
+  --font-sans: var(--sl-font-sans, "DM Sans", ui-sans-serif, system-ui, sans-serif);
+  --font-mono: var(--sl-font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, monospace);
   --color-sl-canvas: var(--sl-bg-canvas);
   --color-sl-topbar: var(--sl-bg-topbar);
   --color-sl-surface: var(--sl-bg-surface);
   --color-sl-elevated: var(--sl-bg-elevated);
+  --color-sl-hover: var(--sl-bg-hover);
+  --color-sl-active: var(--sl-bg-active);
+  --color-sl-overlay: var(--sl-bg-overlay);
   --color-sl-border: var(--sl-border);
   --color-sl-border-strong: var(--sl-border-strong);
   --color-sl-heading: var(--sl-text-heading);
@@ -40,11 +92,21 @@
   --color-sl-accent: var(--sl-accent);
   --color-sl-accent-hover: var(--sl-accent-hover);
   --color-sl-accent-contrast: var(--sl-accent-contrast);
+  --color-sl-accent-soft: var(--sl-accent-soft);
+  --color-sl-ring-focus: var(--sl-ring-focus);
   --color-sl-danger: var(--sl-danger);
   --color-sl-danger-text: var(--sl-danger-text);
   --color-sl-success: var(--sl-success);
   --color-sl-success-text: var(--sl-success-text);
+  --color-sl-warning: var(--sl-warning);
   --color-sl-warning-text: var(--sl-warning-text);
+  --color-sl-info: var(--sl-info);
+  --color-sl-info-text: var(--sl-info-text);
+  --radius-sl-sm: var(--sl-radius-sm, 0.375rem);
+  --radius-sl-md: var(--sl-radius-md, 0.5rem);
+  --radius-sl-lg: var(--sl-radius-lg, 0.75rem);
+  --shadow-sl-surface: var(--sl-shadow-surface, none);
+  --shadow-sl-popover: var(--sl-shadow-popover, 0 12px 32px rgba(0, 0, 0, 0.28));
 }
 
 @layer base {

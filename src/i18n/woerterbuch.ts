@@ -5,6 +5,8 @@ export interface StorageWoerterbuch {
   overviewSubtitle: string;
   quotasTitle: string;
   quotasSubtitle: string;
+  tabClubs: string;
+  tabUsers: string;
   refresh: string;
   loading: string;
   save: string;
@@ -57,11 +59,13 @@ export interface StorageWoerterbuch {
   jobsSectionDesc: string;
   jobsEmpty: string;
   colJobType: string;
-  colClub: string;
+  colScope: string;
   colRoute: string;
   colResult: string;
   colProcessed: string;
   colTime: string;
+  scopeClubLabel: string;
+  scopeUserLabel: string;
   jobReconcile: string;
   jobMigrate: string;
   jobCleanup: string;
@@ -69,10 +73,13 @@ export interface StorageWoerterbuch {
   jobFailed: string;
   defaultPolicyTitle: string;
   defaultPolicySubtitle: string;
+  userDefaultPolicyTitle: string;
+  userDefaultPolicySubtitle: string;
   defaultLimitLabel: string;
   softLimitLabel: string;
   savePolicy: string;
   policySaved: string;
+  userPolicySaved: string;
   unconfiguredBannerTitle: string;
   unconfiguredBannerBody: string;
   applyDefaultBulk: string;
@@ -80,16 +87,21 @@ export interface StorageWoerterbuch {
   applying: string;
   setDefaultRow: string;
   filterAll: string;
+  filterDisabled: string;
   filterWarning: string;
   filterHardLimit: string;
   filterNoLimit: string;
+  filterUnlimited: string;
   searchClubsPlaceholder: string;
+  searchUsersPlaceholder: string;
   colClubName: string;
+  colUserName: string;
   colNode: string;
   colUsage: string;
   colQuota: string;
   colState: string;
   stateNormal: string;
+  stateDisabled: string;
   stateWarning: string;
   stateHardLimit: string;
   stateUnconfigured: string;
@@ -99,7 +111,11 @@ export interface StorageWoerterbuch {
   actionMigrate: string;
   reconciling: string;
   noClubsMatch: string;
+  noUsersMatch: string;
+  usersUnsupportedHint: string;
   quotaModalTitle: string;
+  quotaModalUserTitle: string;
+  quotaModeDisabled: string;
   quotaModeLimited: string;
   quotaModeUnlimited: string;
   quotaValueLabel: string;
@@ -108,9 +124,12 @@ export interface StorageWoerterbuch {
   quotaPreviewHard: string;
   quotaPreviewSoft: string;
   quotaPreviewUsage: string;
+  quotaDisabledNotice: string;
   quotaUnlimitedNotice: string;
+  quotaUserUnlimitedNotice: string;
   quotaUnconfiguredHint: string;
   migrationModalTitle: string;
+  migrationModalUserTitle: string;
   migrationSourceLabel: string;
   migrationTargetLabel: string;
   migrationNoTargetNodes: string;
@@ -119,6 +138,7 @@ export interface StorageWoerterbuch {
   migrationCleanupDelayHint: string;
   migrationPipelineTitle: string;
   migrationPipelineSummary: string;
+  migrationPipelineUserSummary: string;
   migrationStart: string;
   migrationRunning: string;
   migrationDoneTitle: string;
@@ -133,7 +153,9 @@ const DE: StorageWoerterbuch = {
     'Backend-agnostische Orchestrierung aller registrierten Storage-Driver, Nodes, Cleanup-Aufträge und System-Jobs.',
   quotasTitle: 'Speicher-Quotas',
   quotasSubtitle:
-    'Globale Standard-Begrenzung für neue Vereine, individuelle Club-Limits, exakter Verbrauchsabgleich und verifizierte Migrationen.',
+    'Zentrale Kontingente für Vereine und persönliche Benutzer-Speicherpools, exakter Verbrauchsabgleich und verifizierte Migrationen.',
+  tabClubs: 'Vereine',
+  tabUsers: 'Benutzer',
   refresh: 'Aktualisieren',
   loading: 'Daten werden geladen…',
   save: 'Speichern',
@@ -145,7 +167,7 @@ const DE: StorageWoerterbuch = {
   kpiDrivers: 'Registrierte Driver',
   kpiActiveNodes: 'Aktive Nodes',
   kpiCleanupDue: 'Fällige Cleanup-Einträge',
-  kpiDefaultQuota: 'Standard-Quota',
+  kpiDefaultQuota: 'Vereins-Standard',
   driversSectionTitle: 'Registrierte Storage-Driver-Plugins',
   driversSectionDesc:
     'Konkrete Speicher-Backends binden sich über die privilegierte Capability storage:driver an diesen Provider an.',
@@ -191,23 +213,29 @@ const DE: StorageWoerterbuch = {
   jobsSectionDesc: 'Protokoll der letzten Verbrauchsabgleiche, Migrationen und Cleanup-Läufe.',
   jobsEmpty: 'Noch keine protokollierten Storage-Jobs vorhanden.',
   colJobType: 'Typ',
-  colClub: 'Verein',
+  colScope: 'Scope / Ziel',
   colRoute: 'Node / Route',
   colResult: 'Status',
   colProcessed: 'Objekte / Volumen',
   colTime: 'Zeitpunkt',
+  scopeClubLabel: 'Verein',
+  scopeUserLabel: 'Benutzer',
   jobReconcile: 'Abgleich',
   jobMigrate: 'Migration',
   jobCleanup: 'Cleanup',
   jobSucceeded: 'Erfolgreich',
   jobFailed: 'Fehlgeschlagen',
-  defaultPolicyTitle: 'Globale Standard-Quota',
+  defaultPolicyTitle: 'Globale Vereins-Standard-Quota',
   defaultPolicySubtitle:
     'Wird direkt mit SidelineOS-Core synchronisiert und automatisch auf alle neu angelegten Vereine angewendet.',
+  userDefaultPolicyTitle: 'Globale Benutzer-Standard-Quota',
+  userDefaultPolicySubtitle:
+    'Standard-Kontingent für neue Benutzerkonten. Ab Werk 0 MB (Uploads gesperrt bis zur bewussten Freigabe).',
   defaultLimitLabel: 'Standard-Limit',
   softLimitLabel: 'Soft-Limit (%)',
   savePolicy: 'Standard speichern',
-  policySaved: 'Standard-Quota gespeichert und mit Core synchronisiert.',
+  policySaved: 'Vereins-Standard-Quota gespeichert und mit Core synchronisiert.',
+  userPolicySaved: 'Benutzer-Standard-Quota gespeichert und mit Core synchronisiert.',
   unconfiguredBannerTitle: 'Vereine ohne absolutes Speicherlimit erkannt',
   unconfiguredBannerBody:
     'Vereine besitzen aktuell noch keinen konfigurierten Quota-Wert (NULL) und sind nicht als bewusst unbegrenzt markiert.',
@@ -216,16 +244,21 @@ const DE: StorageWoerterbuch = {
   applying: 'Wird angewendet…',
   setDefaultRow: 'Standard setzen',
   filterAll: 'Alle',
+  filterDisabled: 'Gesperrt (0 MB)',
   filterWarning: 'Warnung',
   filterHardLimit: 'Limit erreicht',
   filterNoLimit: 'Kein Limit',
+  filterUnlimited: 'Unbegrenzt',
   searchClubsPlaceholder: 'Verein, Slug oder Node suchen…',
+  searchUsersPlaceholder: 'Name, Benutzername, UUID oder Node suchen…',
   colClubName: 'Verein',
+  colUserName: 'Benutzer',
   colNode: 'Zugewiesener Node',
   colUsage: 'Belegt',
   colQuota: 'Limit & Auslastung',
   colState: 'Zustand',
   stateNormal: 'Normal',
+  stateDisabled: 'Gesperrt (0 MB)',
   stateWarning: 'Warnung',
   stateHardLimit: 'Limit erreicht',
   stateUnconfigured: 'Kein Limit (Standard ausstehend)',
@@ -235,7 +268,12 @@ const DE: StorageWoerterbuch = {
   actionMigrate: 'Migrieren',
   reconciling: 'Gleiche ab…',
   noClubsMatch: 'Keine Vereine für den gewählten Filter gefunden.',
-  quotaModalTitle: 'Speicher-Quota bearbeiten',
+  noUsersMatch: 'Keine Benutzer für den gewählten Filter gefunden.',
+  usersUnsupportedHint:
+    'Persönliche Benutzer-Speicherpools erfordern eine SidelineOS-Core-Version mit aktiviertem User-Storage-Scope.',
+  quotaModalTitle: 'Vereins-Speicher-Quota bearbeiten',
+  quotaModalUserTitle: 'Benutzer-Speicher-Quota bearbeiten',
+  quotaModeDisabled: 'Gesperrt (0 MB)',
   quotaModeLimited: 'Begrenzt (MB / GB)',
   quotaModeUnlimited: 'Bewusst unbegrenzt',
   quotaValueLabel: 'Speicherlimit',
@@ -244,11 +282,16 @@ const DE: StorageWoerterbuch = {
   quotaPreviewHard: 'Hard-Limit (100 %)',
   quotaPreviewSoft: 'Soft-Limit-Warnung',
   quotaPreviewUsage: 'Aktuelle Auslastung',
+  quotaDisabledNotice:
+    'Mit 0 MB sind Uploads in den persönlichen Speicherpool dieses Benutzers gesperrt. Bestehende Dateien bleiben les- und löschbar.',
   quotaUnlimitedNotice:
     'Dieser Verein wird explizit als unbegrenzt markiert (explicitUnlimited = true) und bei Bulk-Standard-Quota-Läufen übersprungen.',
+  quotaUserUnlimitedNotice:
+    'Dieser Benutzer-Speicherpool wird explizit als unbegrenzt markiert (explicitUnlimited = true).',
   quotaUnconfiguredHint:
     'Für diesen Verein war bisher kein absolutes Limit gesetzt (NULL). Das Feld ist mit der globalen Standard-Quota vorausgefüllt.',
   migrationModalTitle: 'Verein auf Ziel-Node migrieren',
+  migrationModalUserTitle: 'Benutzer-Speicherpool migrieren',
   migrationSourceLabel: 'Aktueller Quell-Node',
   migrationTargetLabel: 'Ziel-Node auswählen',
   migrationNoTargetNodes: 'Keine weiteren aktiven Ziel-Nodes verfügbar.',
@@ -260,6 +303,8 @@ const DE: StorageWoerterbuch = {
   migrationPipelineTitle: 'Verifikationsablauf',
   migrationPipelineSummary:
     '1. readObjectStream vom Quell-Driver · 2. writeObjectStream zum Ziel-Driver · 3. statObject-Größen-/ETag-Prüfung · 4. Atomare Umschaltung (assignClubNode) · 5. Verzögerte Cleanup-Queue',
+  migrationPipelineUserSummary:
+    '1. readObjectStream (users/<uuid>/) · 2. writeObjectStream zum Ziel-Driver · 3. statObject-Größen-/ETag-Prüfung · 4. Atomare Umschaltung (assignUserNode) · 5. Verzögerte Cleanup-Queue',
   migrationStart: 'Migration starten',
   migrationRunning: 'Migriere & verifiziere…',
   migrationDoneTitle: 'Migration erfolgreich verifiziert',
@@ -274,7 +319,9 @@ const EN: StorageWoerterbuch = {
     'Backend-agnostic orchestration across all registered storage drivers, nodes, cleanup tasks, and system jobs.',
   quotasTitle: 'Storage Quotas',
   quotasSubtitle:
-    'Global default quota for new clubs, individual club limits, exact usage reconciliation, and verified migrations.',
+    'Central quotas for clubs and personal user storage pools, exact usage reconciliation, and verified migrations.',
+  tabClubs: 'Clubs',
+  tabUsers: 'Users',
   refresh: 'Refresh',
   loading: 'Loading data…',
   save: 'Save',
@@ -286,7 +333,7 @@ const EN: StorageWoerterbuch = {
   kpiDrivers: 'Registered Drivers',
   kpiActiveNodes: 'Active Nodes',
   kpiCleanupDue: 'Due Cleanup Items',
-  kpiDefaultQuota: 'Default Quota',
+  kpiDefaultQuota: 'Club Default',
   driversSectionTitle: 'Registered Storage Driver Plugins',
   driversSectionDesc:
     'Concrete storage backends register themselves with this provider via the privileged storage:driver capability.',
@@ -332,23 +379,29 @@ const EN: StorageWoerterbuch = {
   jobsSectionDesc: 'Audit log of recent usage reconciliations, migrations, and cleanup runs.',
   jobsEmpty: 'No storage jobs recorded yet.',
   colJobType: 'Type',
-  colClub: 'Club',
+  colScope: 'Scope / Target',
   colRoute: 'Node / Route',
   colResult: 'Status',
   colProcessed: 'Objects / Volume',
   colTime: 'Timestamp',
+  scopeClubLabel: 'Club',
+  scopeUserLabel: 'User',
   jobReconcile: 'Reconcile',
   jobMigrate: 'Migration',
   jobCleanup: 'Cleanup',
   jobSucceeded: 'Succeeded',
   jobFailed: 'Failed',
-  defaultPolicyTitle: 'Global Default Quota',
+  defaultPolicyTitle: 'Global Club Default Quota',
   defaultPolicySubtitle:
     'Synced directly with SidelineOS-Core and automatically applied to newly created clubs.',
+  userDefaultPolicyTitle: 'Global User Default Quota',
+  userDefaultPolicySubtitle:
+    'Default quota for new user accounts. Ships at 0 MB (uploads disabled until explicitly enabled).',
   defaultLimitLabel: 'Default Limit',
   softLimitLabel: 'Soft Limit (%)',
   savePolicy: 'Save Default',
-  policySaved: 'Default quota saved and synced with Core.',
+  policySaved: 'Club default quota saved and synced with Core.',
+  userPolicySaved: 'User default quota saved and synced with Core.',
   unconfiguredBannerTitle: 'Clubs without an absolute storage limit detected',
   unconfiguredBannerBody:
     'clubs currently have no configured quota value (NULL) and are not marked as explicitly unlimited.',
@@ -357,16 +410,21 @@ const EN: StorageWoerterbuch = {
   applying: 'Applying…',
   setDefaultRow: 'Set Default',
   filterAll: 'All',
+  filterDisabled: 'Disabled (0 MB)',
   filterWarning: 'Warning',
   filterHardLimit: 'Limit Reached',
   filterNoLimit: 'No Limit',
+  filterUnlimited: 'Unlimited',
   searchClubsPlaceholder: 'Search club, slug, or node…',
+  searchUsersPlaceholder: 'Search name, username, UUID, or node…',
   colClubName: 'Club',
+  colUserName: 'User',
   colNode: 'Assigned Node',
   colUsage: 'Used',
   colQuota: 'Limit & Utilization',
   colState: 'State',
   stateNormal: 'Nominal',
+  stateDisabled: 'Disabled (0 MB)',
   stateWarning: 'Warning',
   stateHardLimit: 'Limit Reached',
   stateUnconfigured: 'No Limit (Default Pending)',
@@ -376,7 +434,12 @@ const EN: StorageWoerterbuch = {
   actionMigrate: 'Migrate',
   reconciling: 'Reconciling…',
   noClubsMatch: 'No clubs match the selected filter.',
-  quotaModalTitle: 'Edit Storage Quota',
+  noUsersMatch: 'No users match the selected filter.',
+  usersUnsupportedHint:
+    'Personal user storage pools require a SidelineOS-Core version with User Storage Scope enabled.',
+  quotaModalTitle: 'Edit Club Storage Quota',
+  quotaModalUserTitle: 'Edit User Storage Quota',
+  quotaModeDisabled: 'Disabled (0 MB)',
   quotaModeLimited: 'Limited (MB / GB)',
   quotaModeUnlimited: 'Explicitly Unlimited',
   quotaValueLabel: 'Storage Limit',
@@ -385,11 +448,16 @@ const EN: StorageWoerterbuch = {
   quotaPreviewHard: 'Hard Limit (100%)',
   quotaPreviewSoft: 'Soft Limit Warning',
   quotaPreviewUsage: 'Current Utilization',
+  quotaDisabledNotice:
+    'At 0 MB, uploads to this user’s personal storage pool are blocked. Existing files remain readable and deletable.',
   quotaUnlimitedNotice:
     'This club will be explicitly marked as unlimited (explicitUnlimited = true) and skipped during bulk default quota runs.',
+  quotaUserUnlimitedNotice:
+    'This user storage pool will be explicitly marked as unlimited (explicitUnlimited = true).',
   quotaUnconfiguredHint:
     'This club had no absolute limit configured (NULL). The field is prefilled with the global default quota.',
   migrationModalTitle: 'Migrate Club to Target Node',
+  migrationModalUserTitle: 'Migrate User Storage Pool',
   migrationSourceLabel: 'Current Source Node',
   migrationTargetLabel: 'Select Target Node',
   migrationNoTargetNodes: 'No other active target nodes available.',
@@ -401,6 +469,8 @@ const EN: StorageWoerterbuch = {
   migrationPipelineTitle: 'Verification Pipeline',
   migrationPipelineSummary:
     '1. readObjectStream from source driver · 2. writeObjectStream to target driver · 3. statObject size/ETag verification · 4. Atomic switch (assignClubNode) · 5. Deferred cleanup queue',
+  migrationPipelineUserSummary:
+    '1. readObjectStream (users/<uuid>/) · 2. writeObjectStream to target driver · 3. statObject size/ETag verification · 4. Atomic switch (assignUserNode) · 5. Deferred cleanup queue',
   migrationStart: 'Start Migration',
   migrationRunning: 'Migrating & verifying…',
   migrationDoneTitle: 'Migration Verified Successfully',

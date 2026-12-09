@@ -11,8 +11,9 @@ import type {
   StorageDriverAdapter,
   StorageDriverNodeDescriptor,
   UnterstuetzteSprache,
+  UserSpeicherUebersichtEintrag,
 } from '@sidelineos/plugin-sdk';
-import { Database, Gauge, PlugZap, ShieldCheck } from 'lucide-react';
+import { Database, Gauge, Moon, PlugZap, ShieldCheck, Sun } from 'lucide-react';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { StorageSettingsPanels } from '../components/StorageSettingsPanels';
 import { manifest } from '../manifest';
@@ -28,14 +29,18 @@ interface StoredObject {
 }
 
 interface PreviewDbState {
-  policy: {
-    id: number;
-    default_quota_bytes: number;
-    default_soft_limit_percent: number;
-    default_qualified_node_id: string | null;
-    updated_at: string;
-  };
-  overrides: Map<string, { club_id: string; explicit_unlimited: boolean; updated_at: string }>;
+  policies: Map<
+    string,
+    {
+      id: number;
+      scope_type: 'club' | 'user';
+      default_quota_bytes: number | null;
+      default_soft_limit_percent: number;
+      default_qualified_node_id: string | null;
+      updated_at: string;
+    }
+  >;
+  overrides: Map<string, { owner_scope: string; explicit_unlimited: boolean; updated_at: string }>;
   cleanupQueue: Array<{
     id: number;
     driver_id: string;
@@ -49,6 +54,7 @@ interface PreviewDbState {
   jobs: Array<{
     id: number;
     job_type: 'RECONCILE' | 'MIGRATE' | 'CLEANUP';
+    owner_scope: string | null;
     club_id: string | null;
     source_qualified_node_id: string | null;
     target_qualified_node_id: string | null;
@@ -83,18 +89,43 @@ function computeSimpleEtag(body: Uint8Array): string {
 function createInMemoryPluginDb(): PluginDbScope {
   const nowIso = new Date().toISOString();
   const state: PreviewDbState = {
-    policy: {
-      id: 1,
-      default_quota_bytes: 25 * BYTES_PER_GIB,
-      default_soft_limit_percent: 90,
-      default_qualified_node_id: 's3:garage-eu-1',
-      updated_at: nowIso,
-    },
+    policies: new Map([
+      [
+        'club',
+        {
+          id: 1,
+          scope_type: 'club',
+          default_quota_bytes: 25 * BYTES_PER_GIB,
+          default_soft_limit_percent: 90,
+          default_qualified_node_id: 's3:garage-eu-1',
+          updated_at: nowIso,
+        },
+      ],
+      [
+        'user',
+        {
+          id: 2,
+          scope_type: 'user',
+          default_quota_bytes: 0,
+          default_soft_limit_percent: 90,
+          default_qualified_node_id: 's3:garage-eu-1',
+          updated_at: nowIso,
+        },
+      ],
+    ]),
     overrides: new Map([
       [
-        'club-eintracht-akademie',
+        'club:club-eintracht-akademie',
         {
-          club_id: 'club-eintracht-akademie',
+          owner_scope: 'club:club-eintracht-akademie',
+          explicit_unlimited: true,
+          updated_at: nowIso,
+        },
+      ],
+      [
+        'user:55555555-5555-4555-8555-555555555555',
+        {
+          owner_scope: 'user:55555555-5555-4555-8555-555555555555',
           explicit_unlimited: true,
           updated_at: nowIso,
         },
@@ -126,6 +157,7 @@ function createInMemoryPluginDb(): PluginDbScope {
       {
         id: 1,
         job_type: 'RECONCILE',
+        owner_scope: 'club:club-tsv-bergkirchen',
         club_id: 'club-tsv-bergkirchen',
         source_qualified_node_id: 's3:garage-eu-1',
         target_qualified_node_id: null,
@@ -149,38 +181,46 @@ function createInMemoryPluginDb(): PluginDbScope {
       const normalized = sql.replace(/\s+/g, ' ').trim().toUpperCase();
 
       if (normalized.startsWith('SELECT DEFAULT_QUALIFIED_NODE_ID FROM STORAGE_QUOTA_POLICIES')) {
+        const clubPolicy = state.policies.get('club');
         return {
-          rows: [{ default_qualified_node_id: state.policy.default_qualified_node_id }] as T[],
+          rows: [{ default_qualified_node_id: clubPolicy?.default_qualified_node_id ?? null }] as T[],
           rowCount: 1,
         };
       }
 
-      if (normalized.startsWith('SELECT ID, DEFAULT_QUOTA_BYTES')) {
-        return { rows: [{ ...state.policy }] as T[], rowCount: 1 };
+      if (normalized.startsWith('SELECT ID, SCOPE_TYPE, DEFAULT_QUOTA_BYTES')) {
+        const scopeType = String(params[0] ?? 'club');
+        const row = state.policies.get(scopeType);
+        return { rows: row ? ([{ ...row }] as T[]) : [], rowCount: row ? 1 : 0 };
       }
 
       if (normalized.startsWith('INSERT INTO STORAGE_QUOTA_POLICIES')) {
-        state.policy = {
-          id: 1,
-          default_quota_bytes: Number(params[0]),
-          default_soft_limit_percent: Number(params[1]),
-          default_qualified_node_id: (params[2] as string | null) ?? null,
-          updated_at: String(params[3] ?? new Date().toISOString()),
-        };
+        const scopeType = (params[1] === 'user' ? 'user' : 'club') as 'club' | 'user';
+        state.policies.set(scopeType, {
+          id: Number(params[0]),
+          scope_type: scopeType,
+          default_quota_bytes:
+            params[2] === null || params[2] === undefined ? null : Number(params[2]),
+          default_soft_limit_percent: Number(params[3]),
+          default_qualified_node_id: (params[4] as string | null) ?? null,
+          updated_at: String(params[5] ?? new Date().toISOString()),
+        });
         return { rows: [], rowCount: 1 };
       }
 
-      if (normalized.startsWith('SELECT CLUB_ID, EXPLICIT_UNLIMITED FROM CLUB_QUOTA_OVERRIDES')) {
+      if (normalized.startsWith('SELECT OWNER_SCOPE, EXPLICIT_UNLIMITED FROM SCOPE_QUOTA_OVERRIDES')) {
+        const likePattern = typeof params[0] === 'string' ? params[0] : null;
+        const prefix = likePattern?.endsWith('%') ? likePattern.slice(0, -1) : null;
         const rows = Array.from(state.overrides.values())
-          .filter((r) => r.explicit_unlimited)
-          .sort((a, b) => a.club_id.localeCompare(b.club_id));
+          .filter((r) => r.explicit_unlimited && (!prefix || r.owner_scope.startsWith(prefix)))
+          .sort((a, b) => a.owner_scope.localeCompare(b.owner_scope));
         return { rows: rows as T[], rowCount: rows.length };
       }
 
-      if (normalized.startsWith('INSERT INTO CLUB_QUOTA_OVERRIDES')) {
-        const clubId = String(params[0]);
-        state.overrides.set(clubId, {
-          club_id: clubId,
+      if (normalized.startsWith('INSERT INTO SCOPE_QUOTA_OVERRIDES')) {
+        const ownerScope = String(params[0]);
+        state.overrides.set(ownerScope, {
+          owner_scope: ownerScope,
           explicit_unlimited: Boolean(params[1]),
           updated_at: String(params[2] ?? new Date().toISOString()),
         });
@@ -277,13 +317,14 @@ function createInMemoryPluginDb(): PluginDbScope {
         const job = {
           id: state.nextJobId++,
           job_type: params[0] as 'RECONCILE' | 'MIGRATE' | 'CLEANUP',
-          club_id: (params[1] as string | null) ?? null,
-          source_qualified_node_id: (params[2] as string | null) ?? null,
-          target_qualified_node_id: (params[3] as string | null) ?? null,
-          status: params[4] as 'SUCCEEDED' | 'FAILED',
-          objects_processed: Number(params[5] ?? 0),
-          bytes_processed: Number(params[6] ?? 0),
-          summary: String(params[7] ?? ''),
+          owner_scope: (params[1] as string | null) ?? null,
+          club_id: (params[2] as string | null) ?? null,
+          source_qualified_node_id: (params[3] as string | null) ?? null,
+          target_qualified_node_id: (params[4] as string | null) ?? null,
+          status: params[5] as 'SUCCEEDED' | 'FAILED',
+          objects_processed: Number(params[6] ?? 0),
+          bytes_processed: Number(params[7] ?? 0),
+          summary: String(params[8] ?? ''),
           created_at: new Date().toISOString(),
         };
         state.jobs.unshift(job);
@@ -532,6 +573,20 @@ function createMockWorkbenchRuntime() {
           etag: computeSimpleEtag(makeFakeBytes(280_000, 41)),
           lastModified: new Date().toISOString(),
         },
+        {
+          key: 'users/22222222-2222-4222-8222-222222222222/clips/analyse-01.mp4',
+          body: makeFakeBytes(310_000, 71),
+          contentType: 'video/mp4',
+          etag: computeSimpleEtag(makeFakeBytes(310_000, 71)),
+          lastModified: new Date().toISOString(),
+        },
+        {
+          key: 'users/33333333-3333-4333-8333-333333333333/clips/scouting-final.mp4',
+          body: makeFakeBytes(490_000, 72),
+          contentType: 'video/mp4',
+          etag: computeSimpleEtag(makeFakeBytes(490_000, 72)),
+          lastModified: new Date().toISOString(),
+        },
       ],
       'r2-eu-west': [
         {
@@ -546,6 +601,13 @@ function createMockWorkbenchRuntime() {
           body: makeFakeBytes(190_000, 61),
           contentType: 'video/mp4',
           etag: computeSimpleEtag(makeFakeBytes(190_000, 61)),
+          lastModified: new Date().toISOString(),
+        },
+        {
+          key: 'users/55555555-5555-4555-8555-555555555555/raw/highlight-reel.mp4',
+          body: makeFakeBytes(620_000, 75),
+          contentType: 'video/mp4',
+          etag: computeSimpleEtag(makeFakeBytes(620_000, 75)),
           lastModified: new Date().toISOString(),
         },
       ],
@@ -694,8 +756,77 @@ function createMockWorkbenchRuntime() {
     ],
   ]);
 
+  const users = new Map<string, UserSpeicherUebersichtEintrag>([
+    [
+      '11111111-1111-4111-8111-111111111111',
+      {
+        uuid: '11111111-1111-4111-8111-111111111111',
+        benutzername: 'anna.coach',
+        vollerName: 'Anna Weber',
+        speicher: buildClubStorage('s3:garage-eu-1', 0, 0, 90),
+      },
+    ],
+    [
+      '22222222-2222-4222-8222-222222222222',
+      {
+        uuid: '22222222-2222-4222-8222-222222222222',
+        benutzername: 'lukas.video',
+        vollerName: 'Lukas Meyer',
+        speicher: buildClubStorage(
+          's3:garage-eu-1',
+          2 * BYTES_PER_GIB,
+          740 * BYTES_PER_MIB,
+          90
+        ),
+      },
+    ],
+    [
+      '33333333-3333-4333-8333-333333333333',
+      {
+        uuid: '33333333-3333-4333-8333-333333333333',
+        benutzername: 'sara.scout',
+        vollerName: 'Sara Klein',
+        speicher: buildClubStorage(
+          's3:garage-eu-1',
+          1 * BYTES_PER_GIB,
+          940 * BYTES_PER_MIB,
+          90
+        ),
+      },
+    ],
+    [
+      '44444444-4444-4444-8444-444444444444',
+      {
+        uuid: '44444444-4444-4444-8444-444444444444',
+        benutzername: 'tom.analyst',
+        vollerName: 'Tom Berger',
+        speicher: buildClubStorage(
+          's3:garage-eu-1',
+          500 * BYTES_PER_MIB,
+          512 * BYTES_PER_MIB,
+          90
+        ),
+      },
+    ],
+    [
+      '55555555-5555-4555-8555-555555555555',
+      {
+        uuid: '55555555-5555-4555-8555-555555555555',
+        benutzername: 'chris.media',
+        vollerName: 'Chris Hoffmann',
+        speicher: buildClubStorage('s3:r2-eu-west', null, 4 * BYTES_PER_GIB, 90),
+      },
+    ],
+  ]);
+
   let coreDefaultQuota: CoreStorageDefaultQuota = {
     defaultQuotaBytes: 25 * BYTES_PER_GIB,
+    defaultSoftLimitPercent: 90,
+    defaultNodeId: 's3:garage-eu-1',
+  };
+
+  let coreDefaultUserQuota: CoreStorageDefaultQuota = {
+    defaultQuotaBytes: 0,
     defaultSoftLimitPercent: 90,
     defaultNodeId: 's3:garage-eu-1',
   };
@@ -743,6 +874,45 @@ function createMockWorkbenchRuntime() {
         coreDefaultQuota = { ...params };
         return { ...coreDefaultQuota };
       },
+      async listUserStorages() {
+        return Array.from(users.values()).map((u) => ({
+          ...u,
+          speicher: { ...u.speicher },
+        }));
+      },
+      async getUserStorage(userUuid) {
+        const user = users.get(userUuid);
+        return user ? { ...user.speicher } : null;
+      },
+      async setUserQuota(userUuid, { quotaBytes, softLimitPercent }) {
+        const user = users.get(userUuid);
+        if (!user) return null;
+        user.speicher = buildClubStorage(
+          user.speicher.nodeId,
+          quotaBytes,
+          user.speicher.usedBytes,
+          softLimitPercent ?? user.speicher.softLimitPercent
+        );
+        return { ...user.speicher };
+      },
+      async reconcileUserUsage(userUuid, exactUsedBytes) {
+        const user = users.get(userUuid);
+        if (!user) return null;
+        user.speicher = buildClubStorage(
+          user.speicher.nodeId,
+          user.speicher.quotaBytes,
+          exactUsedBytes,
+          user.speicher.softLimitPercent
+        );
+        return { ...user.speicher };
+      },
+      async getDefaultUserQuota() {
+        return { ...coreDefaultUserQuota };
+      },
+      async setDefaultUserQuota(params) {
+        coreDefaultUserQuota = { ...params };
+        return { ...coreDefaultUserQuota };
+      },
     },
     storageNodes: {
       async getClubNode(clubId) {
@@ -758,6 +928,20 @@ function createMockWorkbenchRuntime() {
           club.speicher.softLimitPercent
         );
         return { ...club.speicher };
+      },
+      async getUserNode(userUuid) {
+        return users.get(userUuid)?.speicher.nodeId ?? null;
+      },
+      async assignUserNode(userUuid, nodeId) {
+        const user = users.get(userUuid);
+        if (!user) return null;
+        user.speicher = buildClubStorage(
+          nodeId,
+          user.speicher.quotaBytes,
+          user.speicher.usedBytes,
+          user.speicher.softLimitPercent
+        );
+        return { ...user.speicher };
       },
     },
     storageDrivers: {
@@ -865,6 +1049,7 @@ export function PreviewApp() {
     'storage-quotas'
   );
   const [locale, setLocale] = useState<UnterstuetzteSprache>('de');
+  const [themeMode, setThemeMode] = useState<'dark' | 'light'>('dark');
   const [driversActive, setDriversActive] = useState(true);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -890,7 +1075,10 @@ export function PreviewApp() {
   );
 
   return (
-    <div className="min-h-screen bg-sl-canvas text-sl-primary">
+    <div
+      data-preview-theme={themeMode}
+      className="min-h-screen bg-sl-canvas text-sl-primary"
+    >
       {/* Top Bar Contract: 1-line Brand — Breadcrumb Nav — 1 Primary Action */}
       <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-8 border-b border-sl-border bg-sl-topbar px-6">
         <span className="font-display text-base font-bold tracking-tight text-sl-heading whitespace-nowrap shrink-0">
@@ -979,6 +1167,18 @@ export function PreviewApp() {
                       ? 'Restore Mock Drivers'
                       : 'Mock-Driver aktivieren'}
                 </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setThemeMode((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-sl-border bg-sl-surface px-3 py-2 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading"
+              >
+                {themeMode === 'dark' ? (
+                  <Sun className="h-3.5 w-3.5" />
+                ) : (
+                  <Moon className="h-3.5 w-3.5" />
+                )}
+                <span>{themeMode === 'dark' ? 'Light Theme testen' : 'Dark Theme testen'}</span>
               </button>
             </div>
           </div>

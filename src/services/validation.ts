@@ -1,6 +1,7 @@
 export const BYTES_PER_MIB = 1024 * 1024;
 export const BYTES_PER_GIB = 1024 * 1024 * 1024;
-export const DEFAULT_QUOTA_BYTES = 25 * BYTES_PER_GIB; // 25 GiB
+export const DEFAULT_QUOTA_BYTES = 25 * BYTES_PER_GIB; // 25 GiB (Vereine)
+export const DEFAULT_USER_QUOTA_BYTES = 0; // 0 Bytes = Uploads fuer neue Benutzer gesperrt
 export const DEFAULT_SOFT_LIMIT_PERCENT = 90;
 
 export class StorageValidationError extends Error {
@@ -16,9 +17,14 @@ export class StorageValidationError extends Error {
 }
 
 const CLUB_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const USER_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DRIVER_ID_REGEX = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const NODE_SEGMENT_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const QUALIFIED_NODE_REGEX = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
+
+export function formatOwnerScope(scopeType: 'club' | 'user', targetId: string): `club:${string}` | `user:${string}` {
+  return scopeType === 'user' ? `user:${targetId}` : `club:${targetId}`;
+}
 
 export function validateClubId(raw: unknown): string {
   const value = typeof raw === 'string' ? raw.trim() : '';
@@ -26,6 +32,17 @@ export function validateClubId(raw: unknown): string {
     throw new StorageValidationError(
       'Ungültige Vereins-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich.',
       'INVALID_CLUB_ID'
+    );
+  }
+  return value;
+}
+
+export function validateUserUuid(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!value || !USER_UUID_REGEX.test(value)) {
+    throw new StorageValidationError(
+      'Ungültige Benutzer-UUID. Erwartet wird eine kanonische UUID (z. B. 550e8400-e29b-41d4-a716-446655440000).',
+      'INVALID_USER_UUID'
     );
   }
   return value;
@@ -85,12 +102,22 @@ export function validateSoftLimitPercent(raw: unknown, fallback = DEFAULT_SOFT_L
   return n;
 }
 
-function parseFiniteQuotaBytes(rawBytes: unknown, rawMiB: unknown, rawGiB: unknown): number | null {
+function parseFiniteQuotaBytes(
+  rawBytes: unknown,
+  rawMiB: unknown,
+  rawGiB: unknown,
+  options: { allowZero?: boolean } = {}
+): number | null {
+  const allowZero = options.allowZero === true;
+
   if (rawBytes !== undefined && rawBytes !== null && rawBytes !== '') {
     const n = Number(rawBytes);
+    if (allowZero && n === 0) return 0;
     if (!Number.isFinite(n) || !Number.isInteger(n) || n < BYTES_PER_MIB || n > Number.MAX_SAFE_INTEGER) {
       throw new StorageValidationError(
-        'Die Speicher-Quota in Bytes muss eine ganze Zahl von mindestens 1 MiB (1.048.576 Bytes) sein.',
+        allowZero
+          ? 'Die Speicher-Quota in Bytes muss 0 (gesperrt) oder eine ganze Zahl von mindestens 1 MiB (1.048.576 Bytes) sein.'
+          : 'Die Speicher-Quota in Bytes muss eine ganze Zahl von mindestens 1 MiB (1.048.576 Bytes) sein.',
         'INVALID_QUOTA_BYTES'
       );
     }
@@ -99,9 +126,12 @@ function parseFiniteQuotaBytes(rawBytes: unknown, rawMiB: unknown, rawGiB: unkno
 
   if (rawGiB !== undefined && rawGiB !== null && rawGiB !== '') {
     const g = Number(rawGiB);
+    if (allowZero && g === 0) return 0;
     if (!Number.isFinite(g) || g <= 0) {
       throw new StorageValidationError(
-        'Die Speicher-Quota in GB muss größer als 0 sein.',
+        allowZero
+          ? 'Die Speicher-Quota in GB muss 0 (gesperrt) oder größer als 0 sein.'
+          : 'Die Speicher-Quota in GB muss größer als 0 sein.',
         'INVALID_QUOTA_GIB'
       );
     }
@@ -117,9 +147,12 @@ function parseFiniteQuotaBytes(rawBytes: unknown, rawMiB: unknown, rawGiB: unkno
 
   if (rawMiB !== undefined && rawMiB !== null && rawMiB !== '') {
     const m = Number(rawMiB);
+    if (allowZero && m === 0) return 0;
     if (!Number.isFinite(m) || m < 1) {
       throw new StorageValidationError(
-        'Die Speicher-Quota in MB muss mindestens 1 MB betragen.',
+        allowZero
+          ? 'Die Speicher-Quota in MB muss 0 (gesperrt) oder mindestens 1 MB betragen.'
+          : 'Die Speicher-Quota in MB muss mindestens 1 MB betragen.',
         'INVALID_QUOTA_MIB'
       );
     }
@@ -142,7 +175,12 @@ export interface ValidatedClubQuotaParams {
   explicitUnlimited: boolean;
 }
 
-export function validateClubQuotaParams(body: Record<string, unknown>): ValidatedClubQuotaParams {
+export type ValidatedScopeQuotaParams = ValidatedClubQuotaParams;
+
+export function validateScopeQuotaParams(
+  body: Record<string, unknown>,
+  options: { allowZero?: boolean } = {}
+): ValidatedScopeQuotaParams {
   const softLimitPercent = validateSoftLimitPercent(body.softLimitPercent, DEFAULT_SOFT_LIMIT_PERCENT);
   const explicitUnlimited = body.explicitUnlimited === true;
 
@@ -173,12 +211,9 @@ export function validateClubQuotaParams(body: Record<string, unknown>): Validate
     );
   }
 
-  const quotaBytes = parseFiniteQuotaBytes(body.quotaBytes, body.quotaMiB, body.quotaGiB);
+  const quotaBytes = parseFiniteQuotaBytes(body.quotaBytes, body.quotaMiB, body.quotaGiB, options);
   if (quotaBytes === null) {
-    throw new StorageValidationError(
-      'Ungültiger Quota-Wert.',
-      'INVALID_QUOTA_VALUE'
-    );
+    throw new StorageValidationError('Ungültiger Quota-Wert.', 'INVALID_QUOTA_VALUE');
   }
 
   return {
@@ -188,24 +223,53 @@ export function validateClubQuotaParams(body: Record<string, unknown>): Validate
   };
 }
 
+export function validateClubQuotaParams(body: Record<string, unknown>): ValidatedClubQuotaParams {
+  return validateScopeQuotaParams(body, { allowZero: false });
+}
+
+export function validateUserQuotaParams(body: Record<string, unknown>): ValidatedScopeQuotaParams {
+  return validateScopeQuotaParams(body, { allowZero: true });
+}
+
 export interface ValidatedQuotaPolicyParams {
-  defaultQuotaBytes?: number;
+  defaultQuotaBytes?: number | null;
+  hasDefaultQuotaBytes: boolean;
   defaultSoftLimitPercent?: number;
   defaultQualifiedNodeId?: string | null;
   hasDefaultQualifiedNodeId: boolean;
 }
 
 export function validateQuotaPolicyParams(
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  options: { allowZero?: boolean; allowNull?: boolean } = {}
 ): ValidatedQuotaPolicyParams {
+  const allowZero = options.allowZero === true;
+  const allowNull = options.allowNull === true;
+
+  const explicitUnlimited = allowNull && body.explicitUnlimited === true;
+  const hasExplicitNull =
+    allowNull &&
+    Object.prototype.hasOwnProperty.call(body, 'defaultQuotaBytes') &&
+    body.defaultQuotaBytes === null;
+
   const hasQuotaInput =
     (body.defaultQuotaBytes !== undefined && body.defaultQuotaBytes !== null && body.defaultQuotaBytes !== '') ||
     (body.defaultQuotaMiB !== undefined && body.defaultQuotaMiB !== null && body.defaultQuotaMiB !== '') ||
     (body.defaultQuotaGiB !== undefined && body.defaultQuotaGiB !== null && body.defaultQuotaGiB !== '');
 
-  const defaultQuotaBytes = hasQuotaInput
-    ? parseFiniteQuotaBytes(body.defaultQuotaBytes, body.defaultQuotaMiB, body.defaultQuotaGiB) ?? undefined
-    : undefined;
+  let hasDefaultQuotaBytes = false;
+  let defaultQuotaBytes: number | null | undefined = undefined;
+
+  if (explicitUnlimited || (hasExplicitNull && !hasQuotaInput)) {
+    hasDefaultQuotaBytes = true;
+    defaultQuotaBytes = null;
+  } else if (hasQuotaInput) {
+    hasDefaultQuotaBytes = true;
+    defaultQuotaBytes =
+      parseFiniteQuotaBytes(body.defaultQuotaBytes, body.defaultQuotaMiB, body.defaultQuotaGiB, {
+        allowZero,
+      }) ?? undefined;
+  }
 
   const hasSoftLimit =
     body.defaultSoftLimitPercent !== undefined &&
@@ -232,7 +296,7 @@ export function validateQuotaPolicyParams(
   }
 
   if (
-    defaultQuotaBytes === undefined &&
+    !hasDefaultQuotaBytes &&
     defaultSoftLimitPercent === undefined &&
     !hasDefaultQualifiedNodeId
   ) {
@@ -244,10 +308,17 @@ export function validateQuotaPolicyParams(
 
   return {
     defaultQuotaBytes,
+    hasDefaultQuotaBytes,
     defaultSoftLimitPercent,
     defaultQualifiedNodeId,
     hasDefaultQualifiedNodeId,
   };
+}
+
+export function validateUserQuotaPolicyParams(
+  body: Record<string, unknown>
+): ValidatedQuotaPolicyParams {
+  return validateQuotaPolicyParams(body, { allowZero: true, allowNull: true });
 }
 
 export function validateCleanupDelayMinutes(raw: unknown, fallback = 60): number {

@@ -1506,7 +1506,7 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
 
   it('12. verwaltet Benutzer-Speicherpools (Liste, UUID-Validierung, 0/MiB/Unbegrenzt, Node-Zuweisung & paginiertes Reconcile)', async () => {
     const { createStorageBackendPlugin } = await import(SERVER_BUNDLE_URL);
-    const userUuid = '11111111-1111-4111-8111-111111111111';
+    const userUuid = 'usr-11111111-1111-4111-8111-111111111111';
     const otherUuid = '22222222-2222-4222-8222-222222222222';
 
     const s3Driver = createMockDriver({
@@ -1558,20 +1558,22 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
     const plugin = createStorageBackendPlugin();
     const ctx = createCtx({ db, coreAdmin, manifest: plugin.manifest });
 
-    // Ungültige UUID wird mit 400 INVALID_USER_UUID abgewiesen
-    const badUuidRes = await plugin.handleRequest(
-      {
-        method: 'GET',
-        path: '/users/not-a-uuid/storage',
-        scope: 'system',
-        params: {},
-        query: {},
-        body: null,
-      },
-      ctx
-    );
-    assert.equal(badUuidRes.status, 400);
-    assert.equal(badUuidRes.body.code, 'INVALID_USER_UUID');
+    // Path-Traversal und ungültige Zeichen werden mit 400 INVALID_USER_UUID abgewiesen
+    for (const invalidSegment of ['..%2Fescape', 'user..bad', 'user%20bad']) {
+      const badUuidRes = await plugin.handleRequest(
+        {
+          method: 'GET',
+          path: `/users/${invalidSegment}/storage`,
+          scope: 'system',
+          params: {},
+          query: {},
+          body: null,
+        },
+        ctx
+      );
+      assert.equal(badUuidRes.status, 400, `Erwartet 400 für ${invalidSegment}`);
+      assert.equal(badUuidRes.body.code, 'INVALID_USER_UUID');
+    }
 
     // GET /users liefert Benutzerliste + explicitUnlimited-Markierung
     let res = await plugin.handleRequest(
@@ -1777,7 +1779,7 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
 
   it('14. isoliert Self-Service-BYO-Nodes strikt pro Scope, redigiert Geheimnisse und blockt BYO als globalen System-Standard', async () => {
     const { createStorageBackendPlugin } = await import(SERVER_BUNDLE_URL);
-    const userA = 'aaaa1111-1111-4111-8111-111111111111';
+    const userA = 'usr-aaaa1111-1111-4111-8111-111111111111';
     const userB = 'bbbb2222-2222-4222-8222-222222222222';
 
     const s3Driver = createMockDriver({

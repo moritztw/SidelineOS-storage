@@ -16,8 +16,7 @@ export class StorageValidationError extends Error {
   }
 }
 
-const CLUB_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
-const USER_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SCOPE_ENTITY_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const DRIVER_ID_REGEX = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const NODE_SEGMENT_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const QUALIFIED_NODE_REGEX = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
@@ -28,9 +27,9 @@ export function formatOwnerScope(scopeType: 'club' | 'user', targetId: string): 
 
 export function validateClubId(raw: unknown): string {
   const value = typeof raw === 'string' ? raw.trim() : '';
-  if (!value || !CLUB_ID_REGEX.test(value)) {
+  if (!value || !SCOPE_ENTITY_ID_REGEX.test(value) || value.includes('..')) {
     throw new StorageValidationError(
-      'Ungültige Vereins-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich.',
+      'Ungültige Vereins-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich ohne "..".',
       'INVALID_CLUB_ID'
     );
   }
@@ -38,10 +37,10 @@ export function validateClubId(raw: unknown): string {
 }
 
 export function validateUserUuid(raw: unknown): string {
-  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (!value || !USER_UUID_REGEX.test(value)) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || !SCOPE_ENTITY_ID_REGEX.test(value) || value.includes('..')) {
     throw new StorageValidationError(
-      'Ungültige Benutzer-UUID. Erwartet wird eine kanonische UUID (z. B. 550e8400-e29b-41d4-a716-446655440000).',
+      'Ungültige Benutzer-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich ohne ".." (z. B. usr-550e8400-...).',
       'INVALID_USER_UUID'
     );
   }
@@ -50,9 +49,9 @@ export function validateUserUuid(raw: unknown): string {
 
 export function validateTeamId(raw: unknown): string {
   const value = typeof raw === 'string' ? raw.trim() : '';
-  if (!value || !CLUB_ID_REGEX.test(value)) {
+  if (!value || !SCOPE_ENTITY_ID_REGEX.test(value) || value.includes('..')) {
     throw new StorageValidationError(
-      'Ungültige Team-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich.',
+      'Ungültige Team-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich ohne "..".',
       'INVALID_TEAM_ID'
     );
   }

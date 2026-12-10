@@ -145,11 +145,12 @@ export class StorageDriverRouter {
       }
 
       const allNodes = await this.boundDrivers.listAllNodes();
+      const systemNodes = allNodes.filter((n) => !n.ownerScope || n.ownerScope === 'system');
       const chosen =
-        allNodes.find((n) => n.isDefault && n.status === 'ACTIVE') ??
-        allNodes.find((n) => n.isDefault) ??
-        allNodes.find((n) => n.status === 'ACTIVE') ??
-        allNodes[0];
+        systemNodes.find((n) => n.isDefault && n.status === 'ACTIVE') ??
+        systemNodes.find((n) => n.isDefault) ??
+        systemNodes.find((n) => n.status === 'ACTIVE') ??
+        systemNodes[0];
 
       if (!chosen) {
         throw new StorageRouterError(

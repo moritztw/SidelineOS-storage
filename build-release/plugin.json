@@ -12,6 +12,8 @@
   "icon": "hard-drive",
   "permissions": [
     "db:plugin-schema",
+    "ui:account-panel",
+    "ui:club-panel",
     "ui:system-panel",
     "storage:provider",
     "core:storage-quota-manage",
@@ -21,6 +23,23 @@
     "surface": "system",
     "scopes": ["global"],
     "settingsPanels": [
+      {
+        "id": "account-storage",
+        "target": "account",
+        "group": "Speicher",
+        "label": "Mein Speicher",
+        "labelEn": "My Storage",
+        "routeSegment": "my-storage"
+      },
+      {
+        "id": "club-storage",
+        "target": "club",
+        "group": "Speicher",
+        "label": "Vereins-Speicher",
+        "labelEn": "Club Storage",
+        "routeSegment": "club-storage",
+        "requiredClubRoles": ["CLUB_ADMIN"]
+      },
       {
         "id": "storage-overview",
         "target": "system",

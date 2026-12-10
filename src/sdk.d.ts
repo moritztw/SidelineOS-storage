@@ -78,6 +78,7 @@ declare module '@sidelineos/plugin-sdk' {
 
   export interface ClubSpeicherStatus {
     nodeId: string;
+    istByoNode?: boolean;
     quotaBytes: number | null;
     usedBytes: number;
     softLimitPercent: number;
@@ -88,11 +89,29 @@ declare module '@sidelineos/plugin-sdk' {
 
   export type BenutzerSpeicherStatus = ClubSpeicherStatus;
 
+  export interface TeamSpeicherStatus {
+    quotaBytes: number | null;
+    usedBytes: number;
+    softLimitPercent: number;
+    auslastungProzent: number | null;
+    softLimitErreicht: boolean;
+    hardLimitErreicht: boolean;
+  }
+
   export interface UserSpeicherUebersichtEintrag {
     uuid: string;
     benutzername: string;
     vollerName: string;
     speicher: BenutzerSpeicherStatus;
+  }
+
+  export interface TeamSpeicherUebersichtEintrag {
+    teamId: string;
+    clubId: string;
+    slug: string;
+    name: string;
+    status: TeamStatus;
+    speicher: TeamSpeicherStatus;
   }
 
   export interface ClubKontext {
@@ -109,6 +128,7 @@ declare module '@sidelineos/plugin-sdk' {
     clubId: string;
     name: string;
     status: TeamStatus;
+    speicher?: TeamSpeicherStatus;
     metadata: Record<string, unknown>;
     erstelltAm: string;
   }
@@ -180,6 +200,19 @@ declare module '@sidelineos/plugin-sdk' {
     multipartUpload: boolean;
   }
 
+  export type StorageNodeOwnerScope = 'system' | `club:${string}` | `user:${string}`;
+
+  export interface StorageDriverConfigField {
+    key: string;
+    label: string;
+    labelEn?: string;
+    type: 'text' | 'url' | 'password' | 'boolean' | 'select';
+    required: boolean;
+    placeholder?: string;
+    secret?: boolean;
+    options?: Array<{ value: string; label: string }>;
+  }
+
   export interface StorageDriverNodeDescriptor {
     driverId: string;
     nodeId: string;
@@ -187,6 +220,7 @@ declare module '@sidelineos/plugin-sdk' {
     label: string;
     status: StorageDriverNodeStatus;
     isDefault: boolean;
+    ownerScope?: StorageNodeOwnerScope;
     endpoint?: string;
     region?: string;
     bucket?: string;
@@ -210,6 +244,8 @@ declare module '@sidelineos/plugin-sdk' {
     readonly driverId: string;
     readonly label: string;
     readonly capabilities: StorageDriverCapabilities;
+    readonly supportsSelfService?: boolean;
+    readonly configSchema?: readonly StorageDriverConfigField[];
 
     listNodes(): Promise<StorageDriverNodeDescriptor[]>;
     healthCheck(nodeId?: string): Promise<{ ok: boolean; nachricht: string; latencyMs?: number }>;
@@ -231,6 +267,21 @@ declare module '@sidelineos/plugin-sdk' {
       contentType?: string;
     }): Promise<{ key: string; size: number; etag?: string }>;
     deleteObject(params: { nodeId: string; key: string }): Promise<void>;
+
+    testScopedNodeConfig?(params: {
+      ownerScope: `club:${string}` | `user:${string}`;
+      config: Record<string, unknown>;
+    }): Promise<{ ok: boolean; nachricht: string; latencyMs?: number }>;
+    upsertScopedNode?(params: {
+      ownerScope: `club:${string}` | `user:${string}`;
+      nodeId?: string;
+      label: string;
+      config: Record<string, unknown>;
+    }): Promise<StorageDriverNodeDescriptor>;
+    deleteScopedNode?(params: {
+      ownerScope: `club:${string}` | `user:${string}`;
+      nodeId: string;
+    }): Promise<void>;
 
     presignUpload?(params: {
       nodeId: string;
@@ -321,6 +372,14 @@ declare module '@sidelineos/plugin-sdk' {
     driverId: string;
     label: string;
     capabilities: StorageDriverCapabilities;
+    supportsSelfService?: boolean;
+    configSchema?: readonly StorageDriverConfigField[];
+  }
+
+  export interface PluginSelfServiceStorageScope {
+    readonly ownerScope: `user:${string}` | `club:${string}`;
+    getOwnStorageStatus(): Promise<BenutzerSpeicherStatus | ClubSpeicherStatus | null>;
+    assignOwnNode(nodeId: string): Promise<BenutzerSpeicherStatus | ClubSpeicherStatus | null>;
   }
 
   export interface PluginCoreStorageDriversScope {
@@ -342,6 +401,16 @@ declare module '@sidelineos/plugin-sdk' {
     reconcileClubUsage(clubId: string, exactUsedBytes: number): Promise<ClubSpeicherStatus | null>;
     getDefaultQuota?(): Promise<CoreStorageDefaultQuota>;
     setDefaultQuota?(params: CoreStorageDefaultQuota): Promise<CoreStorageDefaultQuota>;
+    listTeamStorages?(clubId: string): Promise<TeamSpeicherUebersichtEintrag[]>;
+    getTeamStorage?(teamId: string): Promise<TeamSpeicherStatus | null>;
+    setTeamQuota?(
+      teamId: string,
+      params: { quotaBytes: number | null; softLimitPercent?: number }
+    ): Promise<TeamSpeicherStatus | null>;
+    reconcileTeamUsage?(
+      teamId: string,
+      exactUsedBytes: number
+    ): Promise<TeamSpeicherStatus | null>;
     listUserStorages?(): Promise<UserSpeicherUebersichtEintrag[]>;
     getUserStorage?(userUuid: string): Promise<BenutzerSpeicherStatus | null>;
     setUserQuota?(
@@ -424,7 +493,7 @@ declare module '@sidelineos/plugin-sdk' {
   export interface PluginBackendAnfrage {
     method: string;
     path: string;
-    scope: 'team' | 'club' | 'system';
+    scope: 'user' | 'team' | 'club' | 'system';
     params: Record<string, string>;
     query: Record<string, unknown>;
     body: unknown;
@@ -439,6 +508,7 @@ declare module '@sidelineos/plugin-sdk' {
     pluginId: PluginId;
     manifest: PluginManifest;
     db: PluginDbScope;
+    selfServiceStorage?: PluginSelfServiceStorageScope;
     coreAdmin?: PluginCoreAdminScope;
     user: BenutzerKonto;
     locale: UnterstuetzteSprache;

@@ -225,21 +225,28 @@ function createMockDriver({
   driverId,
   label = `Driver ${driverId}`,
   capabilities = { directPresignedUrls: true, multipartUpload: true },
+  supportsSelfService = false,
+  configSchema = [],
   nodes = [],
   pageSize = 1000,
   failDeletes = false,
+  failTestMessage = null,
 }) {
+  const nodeList = nodes.map((n) => ({ ownerScope: 'system', ...n }));
   const buckets = new Map();
-  for (const node of nodes) {
+  for (const node of nodeList) {
     buckets.set(node.nodeId, new Map());
   }
 
   let shouldFailDelete = failDeletes;
+  let scopedCounter = 1;
 
   const adapter = {
     driverId,
     label,
     capabilities,
+    supportsSelfService,
+    configSchema,
     buckets,
     setFailDeletes(val) {
       shouldFailDelete = val;
@@ -257,7 +264,7 @@ function createMockDriver({
       });
     },
     async listNodes() {
-      return nodes.map((n) => ({ ...n }));
+      return nodeList.map((n) => ({ ...n }));
     },
     async healthCheck(nodeId) {
       return {
@@ -344,13 +351,65 @@ function createMockDriver({
     });
   }
 
+  if (supportsSelfService) {
+    adapter.testScopedNodeConfig = async ({ config }) => {
+      if (failTestMessage) {
+        throw new Error(failTestMessage);
+      }
+      if (!config.endpoint || !config.bucket) {
+        return { ok: false, nachricht: 'Endpoint oder Bucket fehlt', latencyMs: 3 };
+      }
+      return { ok: true, nachricht: `Bucket ${config.bucket} erreichbar`, latencyMs: 12 };
+    };
+    adapter.upsertScopedNode = async ({ ownerScope, nodeId, label, config }) => {
+      const resolvedNodeId = nodeId || `byo-${scopedCounter++}`;
+      const existingIdx = nodeList.findIndex((n) => n.nodeId === resolvedNodeId);
+      if (existingIdx >= 0 && nodeList[existingIdx].ownerScope !== ownerScope) {
+        throw new Error('Foreign scope overwrite blocked by driver');
+      }
+      const desc = {
+        driverId,
+        nodeId: resolvedNodeId,
+        qualifiedNodeId: `${driverId}:${resolvedNodeId}`,
+        label,
+        status: 'ACTIVE',
+        isDefault: false,
+        ownerScope,
+        endpoint: config.endpoint,
+        region: config.region,
+        bucket: config.bucket,
+      };
+      if (existingIdx >= 0) {
+        nodeList[existingIdx] = desc;
+      } else {
+        nodeList.push(desc);
+      }
+      if (!buckets.has(resolvedNodeId)) {
+        buckets.set(resolvedNodeId, new Map());
+      }
+      return { ...desc };
+    };
+    adapter.deleteScopedNode = async ({ ownerScope, nodeId }) => {
+      const idx = nodeList.findIndex((n) => n.nodeId === nodeId && n.ownerScope === ownerScope);
+      if (idx < 0) return false;
+      nodeList.splice(idx, 1);
+      buckets.delete(nodeId);
+      return true;
+    };
+  }
+
   return adapter;
 }
 
-function createCoreAdminMock(initialClubs = [], drivers = [], initialUsers = []) {
+function createCoreAdminMock(initialClubs = [], drivers = [], initialUsers = [], initialTeams = []) {
   const clubMap = new Map();
   for (const club of initialClubs) {
     clubMap.set(club.id, { ...club, speicher: { ...club.speicher } });
+  }
+
+  const teamMap = new Map();
+  for (const team of initialTeams) {
+    teamMap.set(team.teamId, { ...team, speicher: { ...team.speicher } });
   }
 
   const userMap = new Map();
@@ -397,6 +456,8 @@ function createCoreAdminMock(initialClubs = [], drivers = [], initialUsers = [])
     driverId: d.driverId,
     label: d.label,
     capabilities: d.capabilities,
+    supportsSelfService: Boolean(d.supportsSelfService),
+    configSchema: d.configSchema,
   }));
 
   const coreAdmin = {
@@ -470,6 +531,31 @@ function createCoreAdminMock(initialClubs = [], drivers = [], initialUsers = [])
         defaultUserQuota = { ...params };
         return { ...defaultUserQuota };
       },
+      async listTeamStorages(clubId) {
+        return Array.from(teamMap.values())
+          .filter((t) => t.clubId === clubId)
+          .map((t) => ({ ...t, speicher: { ...recalc(t.speicher) } }));
+      },
+      async getTeamStorage(teamId) {
+        const t = teamMap.get(teamId);
+        return t ? { ...recalc(t.speicher) } : null;
+      },
+      async setTeamQuota(teamId, { quotaBytes, softLimitPercent }) {
+        const t = teamMap.get(teamId);
+        if (!t) return null;
+        t.speicher = recalc({
+          ...t.speicher,
+          quotaBytes,
+          softLimitPercent: softLimitPercent ?? t.speicher.softLimitPercent,
+        });
+        return { ...t.speicher };
+      },
+      async reconcileTeamUsage(teamId, exactUsedBytes) {
+        const t = teamMap.get(teamId);
+        if (!t) return null;
+        t.speicher = recalc({ ...t.speicher, usedBytes: exactUsedBytes });
+        return { ...t.speicher };
+      },
     },
     storageNodes: {
       async getClubNode(clubId) {
@@ -507,16 +593,62 @@ function createCoreAdminMock(initialClubs = [], drivers = [], initialUsers = [])
     },
   };
 
+  const assignOwnNodeCalls = [];
+  const createSelfServiceScope = (ownerScope) => {
+    const computeByo = async (nodeId) => {
+      if (!nodeId || nodeId === 'default') return false;
+      const allNodes = await coreAdmin.storageDrivers.listAllNodes();
+      const found = allNodes.find((n) => n.qualifiedNodeId === nodeId);
+      return Boolean(found && found.ownerScope === ownerScope);
+    };
+    return {
+      ownerScope,
+      async getOwnStorageStatus() {
+        if (ownerScope.startsWith('user:')) {
+          const u = userMap.get(ownerScope.slice('user:'.length));
+          if (!u) return null;
+          return { ...recalc(u.speicher), istByoNode: await computeByo(u.speicher.nodeId) };
+        }
+        const c = clubMap.get(ownerScope.slice('club:'.length));
+        if (!c) return null;
+        return { ...recalc(c.speicher), istByoNode: await computeByo(c.speicher.nodeId) };
+      },
+      async assignOwnNode(nodeId) {
+        assignOwnNodeCalls.push({ ownerScope, nodeId });
+        if (nodeId !== 'default') {
+          const allNodes = await coreAdmin.storageDrivers.listAllNodes();
+          const target = allNodes.find((n) => n.qualifiedNodeId === nodeId);
+          if (!target || target.ownerScope !== ownerScope) {
+            throw new Error(`Scope mismatch for node '${nodeId}'`);
+          }
+        }
+        if (ownerScope.startsWith('user:')) {
+          const u = userMap.get(ownerScope.slice('user:'.length));
+          if (!u) return null;
+          u.speicher = recalc({ ...u.speicher, nodeId });
+          return { ...u.speicher, istByoNode: await computeByo(u.speicher.nodeId) };
+        }
+        const c = clubMap.get(ownerScope.slice('club:'.length));
+        if (!c) return null;
+        c.speicher = recalc({ ...c.speicher, nodeId });
+        return { ...c.speicher, istByoNode: await computeByo(c.speicher.nodeId) };
+      },
+    };
+  };
+
   return {
     coreAdmin,
     clubMap,
     userMap,
+    teamMap,
     setDefaultCalls,
     setDefaultUserCalls,
     assignNodeCalls,
     assignUserNodeCalls,
+    assignOwnNodeCalls,
     reconcileCalls,
     reconcileUserCalls,
+    createSelfServiceScope,
   };
 }
 
@@ -525,6 +657,10 @@ function createCtx({
   coreAdmin,
   manifest,
   istSysadmin = true,
+  user = null,
+  club = null,
+  clubRolle = null,
+  selfServiceStorage = undefined,
   approvedCapabilities = [
     'storage:provider',
     'core:storage-quota-manage',
@@ -537,7 +673,8 @@ function createCtx({
     manifest,
     db,
     coreAdmin,
-    user: {
+    selfServiceStorage,
+    user: user ?? {
       uuid: 'u-1',
       benutzername: istSysadmin ? 'sysadmin' : 'member',
       vollerName: istSysadmin ? 'Sys Admin' : 'Club Member',
@@ -548,10 +685,10 @@ function createCtx({
       erstelltAm: '2026-01-01T00:00:00.000Z',
     },
     locale: 'de',
-    club: null,
+    club,
     team: null,
     isReadOnly: false,
-    clubRolle: null,
+    clubRolle,
     effektiveTeamRolle: null,
     userGroups: [],
     hasPermission: (p) => manifest.permissions.includes(p),
@@ -592,20 +729,29 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
     assert.ok(manifest.kurzbeschreibung && manifest.kurzbeschreibung.length > 10);
     assert.deepEqual(manifest.permissions, [
       'db:plugin-schema',
+      'ui:account-panel',
+      'ui:club-panel',
       'ui:system-panel',
       'storage:provider',
       'core:storage-quota-manage',
       'core:storage-nodes-manage',
     ]);
-    assert.equal(manifest.navigation.settingsPanels.length, 2);
-    assert.equal(manifest.navigation.settingsPanels[0].id, 'storage-overview');
-    assert.equal(manifest.navigation.settingsPanels[0].target, 'system');
-    assert.equal(manifest.navigation.settingsPanels[0].group, 'Infrastruktur');
-    assert.equal(manifest.navigation.settingsPanels[0].routeSegment, 'storage-overview');
-    assert.equal(manifest.navigation.settingsPanels[1].id, 'storage-quotas');
-    assert.equal(manifest.navigation.settingsPanels[1].target, 'system');
-    assert.equal(manifest.navigation.settingsPanels[1].group, 'Infrastruktur');
-    assert.equal(manifest.navigation.settingsPanels[1].routeSegment, 'storage-quotas');
+    assert.equal(manifest.navigation.settingsPanels.length, 4);
+    assert.equal(manifest.navigation.settingsPanels[0].id, 'account-storage');
+    assert.equal(manifest.navigation.settingsPanels[0].target, 'account');
+    assert.equal(manifest.navigation.settingsPanels[0].routeSegment, 'my-storage');
+    assert.equal(manifest.navigation.settingsPanels[1].id, 'club-storage');
+    assert.equal(manifest.navigation.settingsPanels[1].target, 'club');
+    assert.equal(manifest.navigation.settingsPanels[1].routeSegment, 'club-storage');
+    assert.deepEqual(manifest.navigation.settingsPanels[1].requiredClubRoles, ['CLUB_ADMIN']);
+    assert.equal(manifest.navigation.settingsPanels[2].id, 'storage-overview');
+    assert.equal(manifest.navigation.settingsPanels[2].target, 'system');
+    assert.equal(manifest.navigation.settingsPanels[2].group, 'Infrastruktur');
+    assert.equal(manifest.navigation.settingsPanels[2].routeSegment, 'storage-overview');
+    assert.equal(manifest.navigation.settingsPanels[3].id, 'storage-quotas');
+    assert.equal(manifest.navigation.settingsPanels[3].target, 'system');
+    assert.equal(manifest.navigation.settingsPanels[3].group, 'Infrastruktur');
+    assert.equal(manifest.navigation.settingsPanels[3].routeSegment, 'storage-quotas');
 
     const [sql001, sql002] = await Promise.all([
       fs.readFile(path.join(ROOT_DIR, 'migrations/001_storage_schema.sql'), 'utf8'),
@@ -1627,6 +1773,560 @@ describe('SidelineOS-storage Plugin Testsuite', () => {
     assert.equal(db.state.jobs[0].owner_scope, `user:${userUuid}`);
     assert.equal(db.state.jobs[0].club_id, null);
     assert.equal(db.state.jobs[0].status, 'SUCCEEDED');
+  });
+
+  it('14. isoliert Self-Service-BYO-Nodes strikt pro Scope, redigiert Geheimnisse und blockt BYO als globalen System-Standard', async () => {
+    const { createStorageBackendPlugin } = await import(SERVER_BUNDLE_URL);
+    const userA = 'aaaa1111-1111-4111-8111-111111111111';
+    const userB = 'bbbb2222-2222-4222-8222-222222222222';
+
+    const s3Driver = createMockDriver({
+      driverId: 's3',
+      supportsSelfService: true,
+      configSchema: [
+        { key: 'endpoint', label: 'Endpoint', type: 'url', required: true },
+        { key: 'bucket', label: 'Bucket', type: 'text', required: true },
+        { key: 'secretAccessKey', label: 'Secret', type: 'password', required: true, secret: true },
+      ],
+      nodes: [
+        {
+          driverId: 's3',
+          nodeId: 'sys-1',
+          qualifiedNodeId: 's3:sys-1',
+          label: 'System Node',
+          status: 'ACTIVE',
+          isDefault: true,
+          ownerScope: 'system',
+        },
+      ],
+    });
+
+    const db = createTestDb();
+    const { coreAdmin, createSelfServiceScope } = createCoreAdminMock(
+      [],
+      [s3Driver],
+      [
+        {
+          uuid: userA,
+          benutzername: 'user.a',
+          vollerName: 'User A',
+          speicher: { nodeId: 's3:sys-1', quotaBytes: 0, usedBytes: 0, softLimitPercent: 90 },
+        },
+        {
+          uuid: userB,
+          benutzername: 'user.b',
+          vollerName: 'User B',
+          speicher: { nodeId: 's3:sys-1', quotaBytes: 0, usedBytes: 0, softLimitPercent: 90 },
+        },
+      ]
+    );
+    const plugin = createStorageBackendPlugin();
+
+    const ctxUserA = createCtx({
+      db,
+      coreAdmin,
+      manifest: plugin.manifest,
+      istSysadmin: false,
+      user: {
+        uuid: userA,
+        benutzername: 'user.a',
+        vollerName: 'User A',
+        email: 'a@example.org',
+        istSysadmin: false,
+        preferredLocale: 'de',
+        metadata: {},
+        erstelltAm: '2026-01-01T00:00:00.000Z',
+      },
+      selfServiceStorage: createSelfServiceScope(`user:${userA}`),
+    });
+
+    const ctxUserB = createCtx({
+      db,
+      coreAdmin,
+      manifest: plugin.manifest,
+      istSysadmin: false,
+      user: {
+        uuid: userB,
+        benutzername: 'user.b',
+        vollerName: 'User B',
+        email: 'b@example.org',
+        istSysadmin: false,
+        preferredLocale: 'de',
+        metadata: {},
+        erstelltAm: '2026-01-01T00:00:00.000Z',
+      },
+      selfServiceStorage: createSelfServiceScope(`user:${userB}`),
+    });
+
+    // User A legt eigenen BYO-Node an
+    const createRes = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: '/self-service/nodes',
+        scope: 'user',
+        params: {},
+        query: {},
+        body: {
+          driverId: 's3',
+          label: 'Mein R2 Bucket',
+          config: {
+            endpoint: 'https://r2.user-a.example',
+            bucket: 'user-a-bucket',
+            secretAccessKey: 'super-secret-value-12345',
+          },
+        },
+      },
+      ctxUserA
+    );
+    assert.equal(createRes.status, 201);
+    const nodeAId = createRes.body.node.qualifiedNodeId;
+    assert.equal(createRes.body.node.ownerScope, `user:${userA}`);
+
+    // User A aktiviert eigenen BYO-Node
+    const actRes = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: '/self-service/activate',
+        scope: 'user',
+        params: {},
+        query: {},
+        body: { targetQualifiedNodeId: nodeAId, migrateExisting: false },
+      },
+      ctxUserA
+    );
+    assert.equal(actRes.status, 200);
+    assert.equal(actRes.body.storage.nodeId, nodeAId);
+    assert.equal(actRes.body.storage.istByoNode, true);
+
+    // Aktiver Node von User A darf nicht gelöscht werden -> 409 NODE_IN_USE
+    const delActiveRes = await plugin.handleRequest(
+      {
+        method: 'DELETE',
+        path: `/self-service/nodes/${encodeURIComponent(nodeAId)}`,
+        scope: 'user',
+        params: {},
+        query: {},
+        body: null,
+      },
+      ctxUserA
+    );
+    assert.equal(delActiveRes.status, 409);
+    assert.equal(delActiveRes.body.code, 'NODE_IN_USE');
+
+    // User B sieht User A's Node NICHT im Overview
+    const overviewB = await plugin.handleRequest(
+      { method: 'GET', path: '/self-service/overview', scope: 'user', params: {}, query: {}, body: null },
+      ctxUserB
+    );
+    assert.equal(overviewB.status, 200);
+    assert.equal(overviewB.body.ownNodes.length, 0);
+
+    // User B darf User A's Node weder aktivieren noch löschen -> 403
+    const hijackAct = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: '/self-service/activate',
+        scope: 'user',
+        params: {},
+        query: {},
+        body: { targetQualifiedNodeId: nodeAId },
+      },
+      ctxUserB
+    );
+    assert.equal(hijackAct.status, 403);
+    assert.equal(hijackAct.body.code, 'STORAGE_NODE_SCOPE_MISMATCH');
+
+    const hijackDel = await plugin.handleRequest(
+      {
+        method: 'DELETE',
+        path: `/self-service/nodes/${encodeURIComponent(nodeAId)}`,
+        scope: 'user',
+        params: {},
+        query: {},
+        body: null,
+      },
+      ctxUserB
+    );
+    assert.equal(hijackDel.status, 403);
+    assert.equal(hijackDel.body.code, 'STORAGE_NODE_SCOPE_MISMATCH');
+
+    // Sysadmin darf BYO-Node NICHT als globalen System-Default-Node setzen -> 400
+    const sysCtx = createCtx({ db, coreAdmin, manifest: plugin.manifest, istSysadmin: true });
+    const badDefaultRes = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: '/quota-policy',
+        scope: 'system',
+        params: {},
+        query: {},
+        body: { defaultQualifiedNodeId: nodeAId },
+      },
+      sysCtx
+    );
+    assert.equal(badDefaultRes.status, 400);
+    assert.equal(badDefaultRes.body.code, 'INVALID_SYSTEM_NODE');
+
+    // Geheimnis-Redaktion bei Driver-Fehlern im Verbindungstest
+    const leakyDriver = createMockDriver({
+      driverId: 'leaky',
+      supportsSelfService: true,
+      configSchema: [
+        { key: 'secretAccessKey', label: 'Secret', type: 'password', required: true, secret: true },
+      ],
+      failTestMessage: 'Auth failed for key top-secret-token-9999 on endpoint',
+    });
+    const { coreAdmin: leakyCoreAdmin, createSelfServiceScope: leakyScope } = createCoreAdminMock(
+      [],
+      [leakyDriver],
+      [
+        {
+          uuid: userA,
+          benutzername: 'user.a',
+          vollerName: 'User A',
+          speicher: { nodeId: 'default', quotaBytes: 0, usedBytes: 0, softLimitPercent: 90 },
+        },
+      ]
+    );
+    const leakyPlugin = createStorageBackendPlugin();
+    const leakyTestRes = await leakyPlugin.handleRequest(
+      {
+        method: 'POST',
+        path: '/self-service/test',
+        scope: 'user',
+        params: {},
+        query: {},
+        body: { driverId: 'leaky', config: { secretAccessKey: 'top-secret-token-9999' } },
+      },
+      createCtx({
+        db: createTestDb(),
+        coreAdmin: leakyCoreAdmin,
+        manifest: leakyPlugin.manifest,
+        istSysadmin: false,
+        user: {
+          uuid: userA,
+          benutzername: 'user.a',
+          vollerName: 'User A',
+          email: 'a@example.org',
+          istSysadmin: false,
+          preferredLocale: 'de',
+          metadata: {},
+          erstelltAm: '2026-01-01T00:00:00.000Z',
+        },
+        selfServiceStorage: leakyScope(`user:${userA}`),
+      })
+    );
+    assert.equal(leakyTestRes.status, 200);
+    assert.equal(leakyTestRes.body.ok, false);
+    assert.doesNotMatch(leakyTestRes.body.nachricht, /top-secret-token-9999/);
+    assert.match(leakyTestRes.body.nachricht, /••••/);
+  });
+
+  it('15. führt Self-Service-BYO-Migration ohne Sysadmin-Rechte durch und schützt den Rückwechsel durch Quota-Check', async () => {
+    const { createStorageBackendPlugin } = await import(SERVER_BUNDLE_URL);
+    const userUuid = 'cccc3333-3333-4333-8333-333333333333';
+
+    const s3Driver = createMockDriver({
+      driverId: 's3',
+      supportsSelfService: true,
+      configSchema: [
+        { key: 'endpoint', label: 'Endpoint', type: 'url', required: true },
+        { key: 'bucket', label: 'Bucket', type: 'text', required: true },
+      ],
+      nodes: [
+        {
+          driverId: 's3',
+          nodeId: 'sys-1',
+          qualifiedNodeId: 's3:sys-1',
+          label: 'System Primary',
+          status: 'ACTIVE',
+          isDefault: true,
+          ownerScope: 'system',
+        },
+      ],
+    });
+
+    s3Driver.putRaw('sys-1', `users/${userUuid}/videos/match.mp4`, 'self-service-video-bytes-123456');
+
+    const db = createTestDb();
+    const { coreAdmin, userMap, assignOwnNodeCalls, createSelfServiceScope } = createCoreAdminMock(
+      [],
+      [s3Driver],
+      [
+        {
+          uuid: userUuid,
+          benutzername: 'byo.user',
+          vollerName: 'BYO User',
+          speicher: {
+            nodeId: 's3:sys-1',
+            quotaBytes: 0, // System-Speicher ist auf 0 MB begrenzt
+            usedBytes: 31,
+            softLimitPercent: 90,
+          },
+        },
+      ]
+    );
+    const plugin = createStorageBackendPlugin();
+    const ctxUser = createCtx({
+      db,
+      coreAdmin,
+      manifest: plugin.manifest,
+      istSysadmin: false,
+      user: {
+        uuid: userUuid,
+        benutzername: 'byo.user',
+        vollerName: 'BYO User',
+        email: 'byo@example.org',
+        istSysadmin: false,
+        preferredLocale: 'de',
+        metadata: {},
+        erstelltAm: '2026-01-01T00:00:00.000Z',
+      },
+      selfServiceStorage: createSelfServiceScope(`user:${userUuid}`),
+    });
+
+    // BYO-Node anlegen
+    const createRes = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: '/self-service/nodes',
+        scope: 'user',
+        params: {},
+        query: {},
+        body: {
+          driverId: 's3',
+          label: 'Persönlicher R2',
+          config: { endpoint: 'https://r2.byo.example', bucket: 'byo-user' },
+        },
+      },
+      ctxUser
+    );
+    assert.equal(createRes.status, 201);
+    const byoQualifiedId = createRes.body.node.qualifiedNodeId;
+    const byoRawNodeId = createRes.body.node.nodeId;
+
+    // Aktivieren mit verifizierter Migration (als normaler User, ohne Sysadmin)
+    const migrateRes = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: '/self-service/activate',
+        scope: 'user',
+        params: {},
+        query: {},
+        body: {
+          targetQualifiedNodeId: byoQualifiedId,
+          migrateExisting: true,
+          cleanupDelayMinutes: 30,
+        },
+      },
+      ctxUser
+    );
+    assert.equal(migrateRes.status, 200);
+    assert.equal(migrateRes.body.migrated, true);
+    assert.equal(migrateRes.body.migration.objectsMigrated, 1);
+    assert.equal(assignOwnNodeCalls.length, 1);
+    assert.equal(assignOwnNodeCalls[0].nodeId, byoQualifiedId);
+
+    // Objekt liegt verifiziert auf dem BYO-Node, Quelle in Cleanup-Queue
+    const migratedStat = await s3Driver.statObject({
+      nodeId: byoRawNodeId,
+      key: `users/${userUuid}/videos/match.mp4`,
+    });
+    assert.ok(migratedStat);
+    assert.equal(migratedStat.size, 31);
+    assert.equal(db.state.cleanupQueue.length, 1);
+    assert.equal(db.state.cleanupQueue[0].node_id, 'sys-1');
+
+    // Rückwechsel auf System ('default') ist bei 0 MB System-Quota und 31 B Verbrauch blockiert -> 409
+    const blockedSwitchBack = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: '/self-service/activate',
+        scope: 'user',
+        params: {},
+        query: {},
+        body: { targetQualifiedNodeId: 'default', migrateExisting: false },
+      },
+      ctxUser
+    );
+    assert.equal(blockedSwitchBack.status, 409);
+    assert.equal(blockedSwitchBack.body.code, 'SYSTEM_QUOTA_INSUFFICIENT');
+
+    // Sobald System-Quota ausreicht, funktioniert der Rückwechsel + anschließendes Löschen des BYO-Nodes
+    userMap.get(userUuid).speicher.quotaBytes = 10 * BYTES_PER_MIB;
+    const okSwitchBack = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: '/self-service/activate',
+        scope: 'user',
+        params: {},
+        query: {},
+        body: { targetQualifiedNodeId: 'default', migrateExisting: false },
+      },
+      ctxUser
+    );
+    assert.equal(okSwitchBack.status, 200);
+    assert.equal(okSwitchBack.body.storage.nodeId, 'default');
+    assert.equal(okSwitchBack.body.storage.istByoNode, false);
+
+    const delRes = await plugin.handleRequest(
+      {
+        method: 'DELETE',
+        path: `/self-service/nodes/${encodeURIComponent(byoQualifiedId)}`,
+        scope: 'user',
+        params: {},
+        query: {},
+        body: null,
+      },
+      ctxUser
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.body.deleted, true);
+  });
+
+  it('16. verwaltet Team-Unterkontingente im Club-Self-Service (RBAC + Isolation) und Sysadmin-Reconcile', async () => {
+    const { createStorageBackendPlugin } = await import(SERVER_BUNDLE_URL);
+
+    const s3Driver = createMockDriver({
+      driverId: 's3',
+      nodes: [
+        {
+          driverId: 's3',
+          nodeId: 'sys-1',
+          qualifiedNodeId: 's3:sys-1',
+          label: 'System Primary',
+          status: 'ACTIVE',
+          isDefault: true,
+          ownerScope: 'system',
+        },
+      ],
+    });
+    s3Driver.putRaw('sys-1', 'clubs/club-1/teams/team-a/clip-1.mp4', Buffer.alloc(4096, 1));
+    s3Driver.putRaw('sys-1', 'clubs/club-1/teams/team-a/clip-2.mp4', Buffer.alloc(2048, 2));
+    s3Driver.putRaw('sys-1', 'clubs/club-1/teams/team-b/other.mp4', Buffer.alloc(9999, 3));
+
+    const db = createTestDb();
+    const { coreAdmin, teamMap, createSelfServiceScope } = createCoreAdminMock(
+      [
+        {
+          id: 'club-1',
+          slug: 'club-1',
+          name: 'TSV Eins',
+          speicher: {
+            nodeId: 's3:sys-1',
+            quotaBytes: 25 * BYTES_PER_GIB,
+            usedBytes: 0,
+            softLimitPercent: 90,
+          },
+        },
+      ],
+      [s3Driver],
+      [],
+      [
+        {
+          teamId: 'team-a',
+          clubId: 'club-1',
+          slug: 'herren-1',
+          name: '1. Herren',
+          status: 'ACTIVE',
+          speicher: { quotaBytes: null, usedBytes: 0, softLimitPercent: 90 },
+        },
+        {
+          teamId: 'team-foreign',
+          clubId: 'club-other',
+          slug: 'fremd',
+          name: 'Fremdes Team',
+          status: 'ACTIVE',
+          speicher: { quotaBytes: null, usedBytes: 0, softLimitPercent: 90 },
+        },
+      ]
+    );
+
+    const plugin = createStorageBackendPlugin();
+    const clubObj = { id: 'club-1', slug: 'club-1', name: 'TSV Eins' };
+
+    // Normales Club-Mitglied (kein CLUB_ADMIN) -> 403
+    const memberCtx = createCtx({
+      db,
+      coreAdmin,
+      manifest: plugin.manifest,
+      istSysadmin: false,
+      club: clubObj,
+      clubRolle: 'MEMBER',
+      selfServiceStorage: createSelfServiceScope('club:club-1'),
+    });
+    const deniedRes = await plugin.handleRequest(
+      { method: 'GET', path: '/self-service/teams', scope: 'club', params: {}, query: {}, body: null },
+      memberCtx
+    );
+    assert.equal(deniedRes.status, 403);
+    assert.equal(deniedRes.body.code, 'CLUB_ADMIN_REQUIRED');
+
+    // CLUB_ADMIN sieht nur Teams seines Vereins und kann Unterkontingent setzen
+    const adminCtx = createCtx({
+      db,
+      coreAdmin,
+      manifest: plugin.manifest,
+      istSysadmin: false,
+      club: clubObj,
+      clubRolle: 'CLUB_ADMIN',
+      selfServiceStorage: createSelfServiceScope('club:club-1'),
+    });
+    const listRes = await plugin.handleRequest(
+      { method: 'GET', path: '/self-service/teams', scope: 'club', params: {}, query: {}, body: null },
+      adminCtx
+    );
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.body.teams.length, 1);
+    assert.equal(listRes.body.teams[0].teamId, 'team-a');
+
+    // Fremdes Team darf vom CLUB_ADMIN nicht bearbeitet werden -> 404
+    const foreignRes = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: '/self-service/teams/team-foreign/quota',
+        scope: 'club',
+        params: {},
+        query: {},
+        body: { quotaGiB: 5 },
+      },
+      adminCtx
+    );
+    assert.equal(foreignRes.status, 404);
+
+    // Eigenes Team-Limit setzen (5 GiB, 85 % Soft-Limit)
+    const setRes = await plugin.handleRequest(
+      {
+        method: 'PUT',
+        path: '/self-service/teams/team-a/quota',
+        scope: 'club',
+        params: {},
+        query: {},
+        body: { quotaGiB: 5, softLimitPercent: 85 },
+      },
+      adminCtx
+    );
+    assert.equal(setRes.status, 200);
+    assert.equal(teamMap.get('team-a').speicher.quotaBytes, 5 * BYTES_PER_GIB);
+    assert.equal(teamMap.get('team-a').speicher.softLimitPercent, 85);
+
+    // Sysadmin-Reconcile über clubs/club-1/teams/team-a/ zählt nur die 2 Objekte (6144 Bytes)
+    const sysCtx = createCtx({ db, coreAdmin, manifest: plugin.manifest, istSysadmin: true });
+    const recRes = await plugin.handleRequest(
+      {
+        method: 'POST',
+        path: '/clubs/club-1/teams/team-a/reconcile',
+        scope: 'system',
+        params: {},
+        query: {},
+        body: {},
+      },
+      sysCtx
+    );
+    assert.equal(recRes.status, 200);
+    assert.equal(recRes.body.ownerScope, 'team:team-a');
+    assert.equal(recRes.body.objectsCounted, 2);
+    assert.equal(recRes.body.exactUsedBytes, 6144);
+    assert.equal(teamMap.get('team-a').speicher.usedBytes, 6144);
   });
 });
 

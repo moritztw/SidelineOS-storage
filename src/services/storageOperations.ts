@@ -3,6 +3,7 @@ import type {
   ClubSpeicherStatus,
   PluginCoreAdminScope,
   PluginDbScope,
+  PluginSelfServiceStorageScope,
 } from '@sidelineos/plugin-sdk';
 import type {
   ApplyDefaultQuotaResult,
@@ -13,6 +14,7 @@ import type {
   MigrateUserNodeResult,
   ReconcileClubUsageResult,
   ReconcileScopeUsageResult,
+  ReconcileTeamUsageResult,
   ReconcileUserUsageResult,
   StorageJobRunDTO,
   StorageJobStatus,
@@ -696,36 +698,154 @@ export async function reconcileUserStorageUsage(params: {
 }
 
 /**
+ * Exakter, paginierter Verbrauchsabgleich für optionale Team-Unterkontingente
+ * über den Präfix `clubs/<clubId>/teams/<teamId>/` auf dem Vereins-Node.
+ */
+export async function reconcileTeamStorageUsage(params: {
+  clubId: string;
+  teamId: string;
+  nodeIdOverride?: string;
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+  coreAdmin: PluginCoreAdminScope;
+}): Promise<ReconcileTeamUsageResult> {
+  const { clubId, teamId, nodeIdOverride, db, router, coreAdmin } = params;
+
+  if (!coreAdmin.storageQuota?.reconcileTeamUsage) {
+    throw new StorageValidationError(
+      'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.reconcileTeamUsage` nicht.',
+      'CORE_FEATURE_UNAVAILABLE',
+      501
+    );
+  }
+
+  const ownerScope = `team:${teamId}` as const;
+  const [existingTeamStorage, clubStorage, clubNodeId] = await Promise.all([
+    coreAdmin.storageQuota.getTeamStorage?.(teamId) ?? Promise.resolve(null),
+    coreAdmin.storageQuota.getClubStorage(clubId),
+    coreAdmin.storageNodes?.getClubNode(clubId) ?? Promise.resolve(null),
+  ]);
+
+  const rawNodeId = nodeIdOverride ?? clubStorage?.nodeId ?? clubNodeId ?? 'default';
+  let resolvedQualifiedNodeId: string | null = null;
+  let objectsCounted = 0;
+  let exactUsedBytes = 0;
+
+  try {
+    const target = await router.resolveDriverAndNode(rawNodeId);
+    resolvedQualifiedNodeId = target.qualifiedNodeId;
+    const prefix = `clubs/${clubId}/teams/${teamId}/`;
+
+    let cursor: string | undefined = undefined;
+    let guard = 0;
+    while (guard < 10_000) {
+      guard += 1;
+      const page = await target.driver.listObjects({
+        nodeId: target.nodeId,
+        prefix,
+        cursor,
+        limit: 1000,
+      });
+
+      for (const obj of page.objects) {
+        objectsCounted += 1;
+        exactUsedBytes += Math.max(0, Math.trunc(obj.size));
+      }
+
+      if (!page.isTruncated || !page.nextCursor || page.nextCursor === cursor) {
+        break;
+      }
+      cursor = page.nextCursor;
+    }
+
+    const updated = (await coreAdmin.storageQuota.reconcileTeamUsage(teamId, exactUsedBytes)) ?? null;
+
+    await recordJobRun(db, {
+      jobType: 'RECONCILE',
+      ownerScope,
+      clubId,
+      sourceQualifiedNodeId: target.qualifiedNodeId,
+      status: 'SUCCEEDED',
+      objectsProcessed: objectsCounted,
+      bytesProcessed: exactUsedBytes,
+      summary: `Team-Verbrauchsabgleich (${ownerScope}) abgeschlossen: ${objectsCounted} Objekte (${exactUsedBytes} Bytes) auf ${target.qualifiedNodeId}.`,
+    });
+
+    return {
+      teamId,
+      clubId,
+      ownerScope,
+      qualifiedNodeId: target.qualifiedNodeId,
+      driverId: target.driverId,
+      nodeId: target.nodeId,
+      objectsCounted,
+      exactUsedBytes,
+      previousUsedBytes: existingTeamStorage?.usedBytes ?? null,
+      storage: updated,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Team-Verbrauchsabgleich fehlgeschlagen.';
+    await recordJobRun(db, {
+      jobType: 'RECONCILE',
+      ownerScope,
+      clubId,
+      sourceQualifiedNodeId: resolvedQualifiedNodeId ?? rawNodeId,
+      status: 'FAILED',
+      objectsProcessed: objectsCounted,
+      bytesProcessed: exactUsedBytes,
+      summary: `Team-Verbrauchsabgleich (${ownerScope}) fehlgeschlagen: ${message}`,
+    });
+    throw err;
+  }
+}
+
+/**
  * Verifizierte Scope-Migration zwischen beliebigen Nodes (Club oder Benutzer),
  * sowohl innerhalb desselben Drivers als auch über unterschiedliche Driver (Cross-Driver).
+ * Unterstützt sowohl Sysadmin-Migrationen als auch mandantenisolierte Self-Service-Migrationen.
  */
 export async function migrateScopeBetweenNodes(params: {
   scopeType: StorageOwnerScopeType;
   targetId: string;
   targetQualifiedNodeId: string;
+  targetNodeIdToAssign?: string;
   cleanupDelayMinutes?: number;
   db: PluginDbScope;
   router: StorageDriverRouter;
-  coreAdmin: PluginCoreAdminScope;
+  coreAdmin?: PluginCoreAdminScope;
+  selfServiceStorage?: PluginSelfServiceStorageScope;
+  skipCoreReconcile?: boolean;
 }): Promise<MigrateScopeNodeResult> {
-  const { scopeType, targetId, targetQualifiedNodeId, db, router, coreAdmin } = params;
+  const {
+    scopeType,
+    targetId,
+    targetQualifiedNodeId,
+    targetNodeIdToAssign,
+    db,
+    router,
+    coreAdmin,
+    selfServiceStorage,
+    skipCoreReconcile = false,
+  } = params;
   const cleanupDelayMinutes = params.cleanupDelayMinutes ?? 60;
   const ownerScope = formatOwnerScope(scopeType, targetId);
 
-  if (!coreAdmin.storageNodes) {
-    throw new StorageValidationError(
-      'Capability `core:storage-nodes-manage` ist nicht freigegeben.',
-      'CAPABILITY_REQUIRED',
-      403
-    );
-  }
+  if (!selfServiceStorage) {
+    if (!coreAdmin?.storageNodes) {
+      throw new StorageValidationError(
+        'Capability `core:storage-nodes-manage` ist nicht freigegeben.',
+        'CAPABILITY_REQUIRED',
+        403
+      );
+    }
 
-  if (scopeType === 'user' && !coreAdmin.storageNodes.assignUserNode) {
-    throw new StorageValidationError(
-      'Die laufende SidelineOS-Core-Version unterstützt `storageNodes.assignUserNode` nicht.',
-      'CORE_FEATURE_UNAVAILABLE',
-      501
-    );
+    if (scopeType === 'user' && !coreAdmin.storageNodes.assignUserNode) {
+      throw new StorageValidationError(
+        'Die laufende SidelineOS-Core-Version unterstützt `storageNodes.assignUserNode` nicht.',
+        'CORE_FEATURE_UNAVAILABLE',
+        501
+      );
+    }
   }
 
   // 1) Ziel-Node prüfen: muss existieren und status === 'ACTIVE' haben
@@ -754,17 +874,24 @@ export async function migrateScopeBetweenNodes(params: {
   }
 
   // 2) Quell-Node ermitteln
-  const coreNodeId =
-    scopeType === 'user'
-      ? await coreAdmin.storageNodes.getUserNode?.(targetId)
-      : await coreAdmin.storageNodes.getClubNode(targetId);
+  let rawSourceNodeId = 'default';
+  if (selfServiceStorage) {
+    const ownStatus = await selfServiceStorage.getOwnStorageStatus();
+    rawSourceNodeId = ownStatus?.nodeId ?? 'default';
+  } else if (coreAdmin?.storageNodes) {
+    const coreNodeId =
+      scopeType === 'user'
+        ? await coreAdmin.storageNodes.getUserNode?.(targetId)
+        : await coreAdmin.storageNodes.getClubNode(targetId);
 
-  const coreStorageNodeId =
-    scopeType === 'user'
-      ? (await coreAdmin.storageQuota?.getUserStorage?.(targetId))?.nodeId
-      : (await coreAdmin.storageQuota?.getClubStorage(targetId))?.nodeId;
+    const coreStorageNodeId =
+      scopeType === 'user'
+        ? (await coreAdmin.storageQuota?.getUserStorage?.(targetId))?.nodeId
+        : (await coreAdmin.storageQuota?.getClubStorage(targetId))?.nodeId;
 
-  const rawSourceNodeId = coreNodeId ?? coreStorageNodeId ?? 'default';
+    rawSourceNodeId = coreNodeId ?? coreStorageNodeId ?? 'default';
+  }
+
   const sourceTarget = await router.resolveDriverAndNode(rawSourceNodeId);
 
   if (sourceTarget.qualifiedNodeId === targetTarget.qualifiedNodeId) {
@@ -885,13 +1012,14 @@ export async function migrateScopeBetweenNodes(params: {
     }
 
     // 4) Nach 100 % verifizierter Übertragung atomar im Core umschalten
-    let updatedStorage =
-      scopeType === 'user'
-        ? await coreAdmin.storageNodes.assignUserNode!(targetId, targetTarget.qualifiedNodeId)
-        : await coreAdmin.storageNodes.assignClubNode(targetId, targetTarget.qualifiedNodeId);
+    let updatedStorage = selfServiceStorage
+      ? await selfServiceStorage.assignOwnNode(targetNodeIdToAssign ?? targetTarget.qualifiedNodeId)
+      : scopeType === 'user'
+        ? await coreAdmin!.storageNodes!.assignUserNode!(targetId, targetTarget.qualifiedNodeId)
+        : await coreAdmin!.storageNodes!.assignClubNode(targetId, targetTarget.qualifiedNodeId);
 
-    // 5) Verbrauch synchronisieren
-    if (coreAdmin.storageQuota) {
+    // 5) Verbrauch synchronisieren (im Self-Service-Modus ohne Sysadmin-Rechte überspringen)
+    if (!skipCoreReconcile && coreAdmin?.storageQuota) {
       const reconciled =
         scopeType === 'user'
           ? await coreAdmin.storageQuota.reconcileUserUsage?.(targetId, bytesMigrated)

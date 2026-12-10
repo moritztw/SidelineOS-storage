@@ -1,14 +1,20 @@
 import type {
   PrivilegiertePluginPermission,
   StorageDriverCapabilities,
+  StorageDriverConfigField,
   StorageDriverNodeDescriptor,
   StorageDriverNodeStatus,
+  StorageNodeOwnerScope,
+  TeamSpeicherStatus,
+  TeamStatus,
 } from '@sidelineos/plugin-sdk';
 
 export type {
   StorageDriverCapabilities,
+  StorageDriverConfigField,
   StorageDriverNodeDescriptor,
   StorageDriverNodeStatus,
+  StorageNodeOwnerScope,
 };
 
 export interface CapabilityStatusDTO {
@@ -36,6 +42,8 @@ export interface DriverOverviewDTO {
   driverId: string;
   label: string;
   capabilities: StorageDriverCapabilities;
+  supportsSelfService?: boolean;
+  configSchema?: readonly StorageDriverConfigField[];
   nodes: StorageDriverNodeDescriptor[];
   error?: string;
 }
@@ -206,4 +214,75 @@ export interface QuotaPolicyUpdateInput {
   defaultSoftLimitPercent?: number;
   defaultQualifiedNodeId?: string | null;
   explicitUnlimited?: boolean;
+}
+
+export interface SelfServiceDriverDTO {
+  pluginId: string;
+  driverId: string;
+  label: string;
+  capabilities: StorageDriverCapabilities;
+  configSchema: readonly StorageDriverConfigField[];
+}
+
+export interface SelfServiceStorageStatusDTO {
+  nodeId: string;
+  istByoNode: boolean;
+  activeNodeLabel: string | null;
+  quotaBytes: number | null;
+  usedBytes: number;
+  softLimitPercent: number;
+  auslastungProzent: number | null;
+  softLimitErreicht: boolean;
+  hardLimitErreicht: boolean;
+}
+
+export interface SelfServiceOverviewDTO {
+  scopeType: StorageOwnerScopeType;
+  ownerScope: StorageOwnerScope;
+  storage: SelfServiceStorageStatusDTO;
+  ownNodes: StorageDriverNodeDescriptor[];
+  selfServiceDrivers: SelfServiceDriverDTO[];
+  canSwitchBackToSystem: boolean;
+  switchBackBlockedReason: string | null;
+}
+
+export interface SelfServiceTestResultDTO {
+  ok: boolean;
+  nachricht: string;
+  latencyMs?: number;
+}
+
+export interface SelfServiceActivateResultDTO {
+  ownerScope: StorageOwnerScope;
+  targetQualifiedNodeId: string;
+  migrated: boolean;
+  migration: MigrateScopeNodeResult | null;
+  storage: SelfServiceStorageStatusDTO;
+}
+
+export interface TeamStorageOverviewDTO {
+  teamId: string;
+  clubId: string;
+  slug: string;
+  name: string;
+  status: TeamStatus;
+  quotaBytes: number | null;
+  usedBytes: number;
+  softLimitPercent: number;
+  auslastungProzent: number | null;
+  softLimitErreicht: boolean;
+  hardLimitErreicht: boolean;
+}
+
+export interface ReconcileTeamUsageResult {
+  teamId: string;
+  clubId: string;
+  ownerScope: `team:${string}`;
+  qualifiedNodeId: string;
+  driverId: string;
+  nodeId: string;
+  objectsCounted: number;
+  exactUsedBytes: number;
+  previousUsedBytes: number | null;
+  storage: TeamSpeicherStatus | null;
 }

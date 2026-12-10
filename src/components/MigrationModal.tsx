@@ -44,6 +44,8 @@ export function MigrationModal({
   const t = getWoerterbuch(locale);
   const isUserScope = target.scopeType === 'user';
 
+  const targetOwnerScope = `${target.scopeType}:${target.id}`;
+
   const selectableNodes = useMemo(() => {
     const list: Array<{
       driverId: string;
@@ -56,6 +58,11 @@ export function MigrationModal({
 
     for (const driver of drivers) {
       for (const node of driver.nodes) {
+        const allowedForTarget =
+          !node.ownerScope ||
+          node.ownerScope === 'system' ||
+          node.ownerScope === targetOwnerScope;
+        if (!allowedForTarget) continue;
         const isSame =
           node.qualifiedNodeId === target.nodeId || node.nodeId === target.nodeId;
         list.push({
@@ -69,7 +76,7 @@ export function MigrationModal({
       }
     }
     return list;
-  }, [drivers, target.nodeId]);
+  }, [drivers, target.nodeId, targetOwnerScope]);
 
   const firstSelectable = selectableNodes.find((n) => n.selectable)?.qualifiedNodeId ?? '';
   const [targetQualifiedNodeId, setTargetQualifiedNodeId] = useState<string>(firstSelectable);
@@ -235,33 +242,42 @@ export function MigrationModal({
                   {selectableNodes.every((n) => !n.selectable) && (
                     <option value="">{t.migrationNoTargetNodes}</option>
                   )}
-                  {drivers.map((driver) => (
-                    <optgroup
-                      key={driver.driverId}
-                      label={`${driver.label} (${driver.driverId})`}
-                    >
-                      {driver.nodes.map((node) => {
-                        const isSame =
-                          node.qualifiedNodeId === target.nodeId || node.nodeId === target.nodeId;
-                        const disabled = node.status !== 'ACTIVE' || isSame;
-                        const suffix = isSame
-                          ? ' (aktuell)'
-                          : node.status !== 'ACTIVE'
-                            ? ` (${node.status})`
-                            : '';
-                        return (
-                          <option
-                            key={node.qualifiedNodeId}
-                            value={node.qualifiedNodeId}
-                            disabled={disabled}
-                          >
-                            {node.qualifiedNodeId} — {node.label}
-                            {suffix}
-                          </option>
-                        );
-                      })}
-                    </optgroup>
-                  ))}
+                  {drivers.map((driver) => {
+                    const visibleNodes = driver.nodes.filter(
+                      (node) =>
+                        !node.ownerScope ||
+                        node.ownerScope === 'system' ||
+                        node.ownerScope === targetOwnerScope
+                    );
+                    if (visibleNodes.length === 0) return null;
+                    return (
+                      <optgroup
+                        key={driver.driverId}
+                        label={`${driver.label} (${driver.driverId})`}
+                      >
+                        {visibleNodes.map((node) => {
+                          const isSame =
+                            node.qualifiedNodeId === target.nodeId || node.nodeId === target.nodeId;
+                          const disabled = node.status !== 'ACTIVE' || isSame;
+                          const suffix = isSame
+                            ? ' (aktuell)'
+                            : node.status !== 'ACTIVE'
+                              ? ` (${node.status})`
+                              : '';
+                          return (
+                            <option
+                              key={node.qualifiedNodeId}
+                              value={node.qualifiedNodeId}
+                              disabled={disabled}
+                            >
+                              {node.qualifiedNodeId} — {node.label}
+                              {suffix}
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    );
+                  })}
                 </select>
               </div>
             </div>

@@ -306,6 +306,19 @@ export function StorageOverviewPanel({
                       </strong>
                     </span>
                     <span aria-hidden="true">·</span>
+                    <span>
+                      {t.driverCapabilitySelfService}:{' '}
+                      <strong
+                        className={
+                          driver.supportsSelfService
+                            ? 'font-medium text-sl-success-text'
+                            : 'font-medium text-sl-subtle'
+                        }
+                      >
+                        {driver.supportsSelfService ? t.supported : t.unsupported}
+                      </strong>
+                    </span>
+                    <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">
                       {driver.nodes.length} {driver.nodes.length === 1 ? 'Node' : 'Nodes'}
                     </span>
@@ -343,9 +356,11 @@ export function StorageOverviewPanel({
               </thead>
               <tbody className="divide-y divide-sl-border">
                 {allNodes.map((node) => {
+                  const isSystemNode = !node.ownerScope || node.ownerScope === 'system';
                   const isConfiguredDefault =
-                    configuredDefaultNodeId === node.qualifiedNodeId ||
-                    (!configuredDefaultNodeId && node.isDefault);
+                    isSystemNode &&
+                    (configuredDefaultNodeId === node.qualifiedNodeId ||
+                      (!configuredDefaultNodeId && node.isDefault));
                   const health = healthByNode[node.qualifiedNodeId];
                   const isChecking = checkingNodeKey === node.qualifiedNodeId;
                   const isSettingDefault = settingDefaultKey === node.qualifiedNodeId;
@@ -369,12 +384,17 @@ export function StorageOverviewPanel({
                       className="transition-colors hover:bg-sl-elevated/40"
                     >
                       <td className="px-6 py-3.5 align-top">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <Server className="h-3.5 w-3.5 shrink-0 text-sl-muted" />
                           <span className="font-medium text-sl-heading">{node.label}</span>
                           {isConfiguredDefault && (
                             <span className="text-xs font-medium text-sl-accent">
                               · {t.defaultNodeBadge}
+                            </span>
+                          )}
+                          {!isSystemNode && (
+                            <span className="font-mono text-xs text-sl-muted">
+                              · {t.nodeScopeByoPrefix} ({node.ownerScope})
                             </span>
                           )}
                         </div>
@@ -439,7 +459,7 @@ export function StorageOverviewPanel({
                             <span>{isChecking ? t.checkingHealth : t.checkHealth}</span>
                           </button>
 
-                          {!isConfiguredDefault && node.status === 'ACTIVE' && (
+                          {isSystemNode && !isConfiguredDefault && node.status === 'ACTIVE' && (
                             <button
                               type="button"
                               onClick={() => void handleSetDefaultNode(node.qualifiedNodeId)}
@@ -631,9 +651,11 @@ export function StorageOverviewPanel({
                     ? { kind: t.scopeUserLabel, target: scopeRaw.slice('user:'.length) }
                     : scopeRaw?.startsWith('club:')
                       ? { kind: t.scopeClubLabel, target: scopeRaw.slice('club:'.length) }
-                      : scopeRaw
-                        ? { kind: '', target: scopeRaw }
-                        : null;
+                      : scopeRaw?.startsWith('team:')
+                        ? { kind: t.scopeTeamLabel, target: scopeRaw.slice('team:'.length) }
+                        : scopeRaw
+                          ? { kind: '', target: scopeRaw }
+                          : null;
                   return (
                     <tr key={job.id} className="transition-colors hover:bg-sl-hover/40">
                       <td className="px-6 py-3 align-top">

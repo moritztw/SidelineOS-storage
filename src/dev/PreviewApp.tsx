@@ -6,14 +6,28 @@ import type {
   PluginBackendKontext,
   PluginCoreAdminScope,
   PluginDbScope,
+  PluginSelfServiceStorageScope,
   PrivilegiertePluginPermission,
   RegisteredStorageDriverInfo,
   StorageDriverAdapter,
+  StorageDriverConfigField,
   StorageDriverNodeDescriptor,
+  StorageNodeOwnerScope,
+  TeamSpeicherStatus,
+  TeamSpeicherUebersichtEintrag,
   UnterstuetzteSprache,
   UserSpeicherUebersichtEintrag,
 } from '@sidelineos/plugin-sdk';
-import { Database, Gauge, Moon, PlugZap, ShieldCheck, Sun } from 'lucide-react';
+import {
+  Building2,
+  Database,
+  Gauge,
+  HardDrive,
+  Moon,
+  PlugZap,
+  ShieldCheck,
+  Sun,
+} from 'lucide-react';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { StorageSettingsPanels } from '../components/StorageSettingsPanels';
 import { manifest } from '../manifest';
@@ -342,16 +356,73 @@ function createInMemoryPluginDb(): PluginDbScope {
   };
 }
 
+const PREVIEW_S3_BYO_SCHEMA: readonly StorageDriverConfigField[] = [
+  {
+    key: 'endpoint',
+    label: 'S3 Endpoint URL',
+    labelEn: 'S3 Endpoint URL',
+    type: 'url',
+    required: true,
+    placeholder: 'https://s3.eu-central-1.amazonaws.com',
+  },
+  {
+    key: 'region',
+    label: 'Region',
+    labelEn: 'Region',
+    type: 'text',
+    required: false,
+    placeholder: 'eu-central-1 oder auto',
+  },
+  {
+    key: 'bucket',
+    label: 'Bucket-Name',
+    labelEn: 'Bucket Name',
+    type: 'text',
+    required: true,
+    placeholder: 'mein-sideline-bucket',
+  },
+  {
+    key: 'accessKeyId',
+    label: 'Access Key ID',
+    labelEn: 'Access Key ID',
+    type: 'text',
+    required: true,
+    placeholder: 'AKIA…',
+  },
+  {
+    key: 'secretAccessKey',
+    label: 'Secret Access Key',
+    labelEn: 'Secret Access Key',
+    type: 'password',
+    required: true,
+    secret: true,
+    placeholder: '••••••••••••••••',
+  },
+  {
+    key: 'forcePathStyle',
+    label: 'Path-Style URLs erzwingen (für MinIO / Garage)',
+    labelEn: 'Force Path-Style URLs (for MinIO / Garage)',
+    type: 'boolean',
+    required: false,
+  },
+];
+
 function createMockDriver(params: {
   driverId: string;
   label: string;
   capabilities: { directPresignedUrls: boolean; multipartUpload: boolean };
+  supportsSelfService?: boolean;
+  configSchema?: readonly StorageDriverConfigField[];
   nodes: StorageDriverNodeDescriptor[];
   initialObjects: Record<string, StoredObject[]>;
   latencyBaseMs: number;
 }): StorageDriverAdapter {
+  const nodeList: StorageDriverNodeDescriptor[] = params.nodes.map((n) => ({
+    ownerScope: 'system',
+    ...n,
+  }));
   const buckets = new Map<string, Map<string, StoredObject>>();
-  for (const node of params.nodes) {
+  for (const node of nodeList) {
     const map = new Map<string, StoredObject>();
     for (const obj of params.initialObjects[node.nodeId] ?? []) {
       map.set(obj.key, obj);
@@ -363,11 +434,75 @@ function createMockDriver(params: {
     driverId: params.driverId,
     label: params.label,
     capabilities: params.capabilities,
+    ...(params.supportsSelfService
+      ? {
+          supportsSelfService: true,
+          configSchema: params.configSchema ?? [],
+          async testScopedNodeConfig({ config }) {
+            const endpoint = typeof config.endpoint === 'string' ? config.endpoint.trim() : '';
+            const bucket = typeof config.bucket === 'string' ? config.bucket.trim() : '';
+            if (!endpoint.startsWith('https://')) {
+              return {
+                ok: false,
+                nachricht: 'Endpoint muss eine gültige HTTPS-URL sein.',
+                latencyMs: 6,
+              };
+            }
+            if (!bucket) {
+              return { ok: false, nachricht: 'Bucket-Name fehlt.', latencyMs: 6 };
+            }
+            return {
+              ok: true,
+              nachricht: `Bucket '${bucket}' unter ${endpoint} erfolgreich geprüft.`,
+              latencyMs: params.latencyBaseMs + 11,
+            };
+          },
+          async upsertScopedNode({ ownerScope, nodeId, label, config }) {
+            const resolvedNodeId =
+              nodeId?.trim() ||
+              `byo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+            const qualifiedNodeId = `${params.driverId}:${resolvedNodeId}`;
+            const existingIdx = nodeList.findIndex((n) => n.nodeId === resolvedNodeId);
+            if (existingIdx >= 0 && nodeList[existingIdx].ownerScope !== ownerScope) {
+              throw new Error('Node gehört zu einem fremden Scope.');
+            }
+            const descriptor: StorageDriverNodeDescriptor = {
+              driverId: params.driverId,
+              nodeId: resolvedNodeId,
+              qualifiedNodeId,
+              label,
+              status: 'ACTIVE',
+              isDefault: false,
+              ownerScope,
+              endpoint: typeof config.endpoint === 'string' ? config.endpoint : undefined,
+              region: typeof config.region === 'string' ? config.region : undefined,
+              bucket: typeof config.bucket === 'string' ? config.bucket : undefined,
+            };
+            if (existingIdx >= 0) {
+              nodeList[existingIdx] = descriptor;
+            } else {
+              nodeList.push(descriptor);
+            }
+            if (!buckets.has(resolvedNodeId)) {
+              buckets.set(resolvedNodeId, new Map());
+            }
+            return { ...descriptor };
+          },
+          async deleteScopedNode({ ownerScope, nodeId }) {
+            const idx = nodeList.findIndex(
+              (n) => n.nodeId === nodeId && n.ownerScope === ownerScope
+            );
+            if (idx < 0) return;
+            nodeList.splice(idx, 1);
+            buckets.delete(nodeId);
+          },
+        }
+      : {}),
     async listNodes() {
-      return params.nodes.map((n) => ({ ...n }));
+      return nodeList.map((n) => ({ ...n }));
     },
     async healthCheck(nodeId?: string) {
-      const target = nodeId ? params.nodes.find((n) => n.nodeId === nodeId) : params.nodes[0];
+      const target = nodeId ? nodeList.find((n) => n.nodeId === nodeId) : nodeList[0];
       if (!target) {
         return { ok: false, nachricht: `Node '${nodeId}' nicht gefunden`, latencyMs: 8 };
       }
@@ -500,6 +635,8 @@ function createMockWorkbenchRuntime() {
     driverId: 's3',
     label: 'S3 / Garage / R2 Driver',
     capabilities: { directPresignedUrls: true, multipartUpload: true },
+    supportsSelfService: true,
+    configSchema: PREVIEW_S3_BYO_SCHEMA,
     latencyBaseMs: 18,
     nodes: [
       {
@@ -643,6 +780,8 @@ function createMockWorkbenchRuntime() {
         driverId: s3Driver.driverId,
         label: s3Driver.label,
         capabilities: s3Driver.capabilities,
+        supportsSelfService: true,
+        configSchema: PREVIEW_S3_BYO_SCHEMA,
       },
       adapter: s3Driver,
     },
@@ -819,6 +958,62 @@ function createMockWorkbenchRuntime() {
     ],
   ]);
 
+  const buildTeamStorage = (
+    quotaBytes: number | null,
+    usedBytes: number,
+    softLimitPercent: number
+  ): TeamSpeicherStatus => {
+    const auslastungProzent =
+      quotaBytes !== null && quotaBytes > 0
+        ? Number(((usedBytes / quotaBytes) * 100).toFixed(2))
+        : null;
+    const isZero = quotaBytes === 0;
+    return {
+      quotaBytes,
+      usedBytes,
+      softLimitPercent,
+      auslastungProzent,
+      softLimitErreicht: isZero || (auslastungProzent !== null && auslastungProzent >= softLimitPercent),
+      hardLimitErreicht: isZero || (auslastungProzent !== null && auslastungProzent >= 100),
+    };
+  };
+
+  const teams = new Map<string, TeamSpeicherUebersichtEintrag>([
+    [
+      'team-herren-1',
+      {
+        teamId: 'team-herren-1',
+        clubId: 'club-tsv-bergkirchen',
+        slug: 'herren-1',
+        name: '1. Herren',
+        status: 'ACTIVE',
+        speicher: buildTeamStorage(10 * BYTES_PER_GIB, Math.round(7.4 * BYTES_PER_GIB), 90),
+      },
+    ],
+    [
+      'team-u19',
+      {
+        teamId: 'team-u19',
+        clubId: 'club-tsv-bergkirchen',
+        slug: 'u19-junioren',
+        name: 'U19 Junioren',
+        status: 'ACTIVE',
+        speicher: buildTeamStorage(null, Math.round(3.1 * BYTES_PER_GIB), 90),
+      },
+    ],
+    [
+      'team-damen-1',
+      {
+        teamId: 'team-damen-1',
+        clubId: 'club-tsv-bergkirchen',
+        slug: 'damen-1',
+        name: '1. Damen',
+        status: 'ACTIVE',
+        speicher: buildTeamStorage(5 * BYTES_PER_GIB, Math.round(4.6 * BYTES_PER_GIB), 85),
+      },
+    ],
+  ]);
+
   let coreDefaultQuota: CoreStorageDefaultQuota = {
     defaultQuotaBytes: 25 * BYTES_PER_GIB,
     defaultSoftLimitPercent: 90,
@@ -913,6 +1108,35 @@ function createMockWorkbenchRuntime() {
         coreDefaultUserQuota = { ...params };
         return { ...coreDefaultUserQuota };
       },
+      async listTeamStorages(clubId) {
+        return Array.from(teams.values())
+          .filter((t) => t.clubId === clubId)
+          .map((t) => ({ ...t, speicher: { ...t.speicher } }));
+      },
+      async getTeamStorage(teamId) {
+        const team = teams.get(teamId);
+        return team ? { ...team.speicher } : null;
+      },
+      async setTeamQuota(teamId, { quotaBytes, softLimitPercent }) {
+        const team = teams.get(teamId);
+        if (!team) return null;
+        team.speicher = buildTeamStorage(
+          quotaBytes,
+          team.speicher.usedBytes,
+          softLimitPercent ?? team.speicher.softLimitPercent
+        );
+        return { ...team.speicher };
+      },
+      async reconcileTeamUsage(teamId, exactUsedBytes) {
+        const team = teams.get(teamId);
+        if (!team) return null;
+        team.speicher = buildTeamStorage(
+          team.speicher.quotaBytes,
+          exactUsedBytes,
+          team.speicher.softLimitPercent
+        );
+        return { ...team.speicher };
+      },
     },
     storageNodes: {
       async getClubNode(clubId) {
@@ -971,72 +1195,162 @@ function createMockWorkbenchRuntime() {
     erstelltAm: '2025-01-01T00:00:00.000Z',
   };
 
+  const previewAccountUser: BenutzerKonto = {
+    uuid: '22222222-2222-4222-8222-222222222222',
+    benutzername: 'lukas.video',
+    vollerName: 'Lukas Meyer',
+    email: 'lukas@sidelineos.local',
+    istSysadmin: false,
+    preferredLocale: 'de',
+    metadata: {},
+    erstelltAm: '2025-07-01T00:00:00.000Z',
+  };
+
+  const previewClubId = 'club-tsv-bergkirchen';
+
   const approvedCaps = new Set<PrivilegiertePluginPermission>([
     'storage:provider',
     'core:storage-quota-manage',
     'core:storage-nodes-manage',
   ]);
 
-  const apiFetch = async (subPfad: string, init?: RequestInit): Promise<Response> => {
-    const url = new URL(subPfad.startsWith('/') ? subPfad : `/${subPfad}`, 'http://preview.local');
-    const query: Record<string, string> = {};
-    url.searchParams.forEach((v, k) => {
-      query[k] = v;
-    });
-
-    let body: unknown = undefined;
-    if (typeof init?.body === 'string' && init.body.length > 0) {
-      try {
-        body = JSON.parse(init.body);
-      } catch {
-        body = init.body;
-      }
-    }
-
-    const ctx: PluginBackendKontext = {
-      pluginId: manifest.id,
-      manifest,
-      db,
-      coreAdmin,
-      user: sysadminUser,
-      locale: 'de',
-      club: null,
-      team: null,
-      isReadOnly: false,
-      clubRolle: null,
-      effektiveTeamRolle: null,
-      userGroups: [],
-      hasPermission: (p) => manifest.permissions.includes(p),
-      hasApprovedCapability: (c) => approvedCaps.has(c),
-    };
-
-    const res = await plugin.handleRequest!(
-      {
-        method: (init?.method ?? 'GET').toUpperCase(),
-        path: url.pathname,
-        scope: 'system',
-        params: {},
-        query,
-        body,
-      },
-      ctx
-    );
-
-    return new Response(JSON.stringify(res.body), {
-      status: res.status,
-      headers: { 'Content-Type': 'application/json' },
-    });
+  const computeIsByoNode = async (nodeId: string, ownerScope: StorageNodeOwnerScope) => {
+    if (!nodeId || nodeId === 'default') return false;
+    const allNodes = await coreAdmin.storageDrivers!.listAllNodes();
+    const found = allNodes.find((n) => n.qualifiedNodeId === nodeId);
+    return Boolean(found && found.ownerScope === ownerScope);
   };
+
+  const createSelfServiceScopeFor = (
+    ownerScope: `user:${string}` | `club:${string}`
+  ): PluginSelfServiceStorageScope => ({
+    ownerScope,
+    async getOwnStorageStatus() {
+      if (ownerScope.startsWith('user:')) {
+        const uid = ownerScope.slice('user:'.length);
+        const u = users.get(uid);
+        if (!u) return null;
+        const istByoNode = await computeIsByoNode(u.speicher.nodeId, ownerScope);
+        return { ...u.speicher, istByoNode };
+      }
+      const cid = ownerScope.slice('club:'.length);
+      const c = clubs.get(cid);
+      if (!c) return null;
+      const istByoNode = await computeIsByoNode(c.speicher.nodeId, ownerScope);
+      return { ...c.speicher, istByoNode };
+    },
+    async assignOwnNode(nodeId: string) {
+      if (nodeId !== 'default') {
+        const allNodes = await coreAdmin.storageDrivers!.listAllNodes();
+        const target = allNodes.find((n) => n.qualifiedNodeId === nodeId);
+        if (!target || target.ownerScope !== ownerScope) {
+          throw new Error(`Node '${nodeId}' gehört nicht zum Scope '${ownerScope}'.`);
+        }
+      }
+      const resolvedNodeId =
+        nodeId === 'default' ? (coreDefaultQuota.defaultNodeId ?? 'default') : nodeId;
+      if (ownerScope.startsWith('user:')) {
+        const uid = ownerScope.slice('user:'.length);
+        const u = users.get(uid);
+        if (!u) return null;
+        u.speicher = buildClubStorage(
+          resolvedNodeId,
+          u.speicher.quotaBytes,
+          u.speicher.usedBytes,
+          u.speicher.softLimitPercent
+        );
+        const istByoNode = await computeIsByoNode(u.speicher.nodeId, ownerScope);
+        return { ...u.speicher, istByoNode };
+      }
+      const cid = ownerScope.slice('club:'.length);
+      const c = clubs.get(cid);
+      if (!c) return null;
+      c.speicher = buildClubStorage(
+        resolvedNodeId,
+        c.speicher.quotaBytes,
+        c.speicher.usedBytes,
+        c.speicher.softLimitPercent
+      );
+      const istByoNode = await computeIsByoNode(c.speicher.nodeId, ownerScope);
+      return { ...c.speicher, istByoNode };
+    },
+  });
+
+  const makeApiFetch =
+    (mode: 'system' | 'account' | 'club') =>
+    async (subPfad: string, init?: RequestInit): Promise<Response> => {
+      const url = new URL(subPfad.startsWith('/') ? subPfad : `/${subPfad}`, 'http://preview.local');
+      const query: Record<string, string> = {};
+      url.searchParams.forEach((v, k) => {
+        query[k] = v;
+      });
+
+      let body: unknown = undefined;
+      if (typeof init?.body === 'string' && init.body.length > 0) {
+        try {
+          body = JSON.parse(init.body);
+        } catch {
+          body = init.body;
+        }
+      }
+
+      const activeClub = mode === 'club' ? (clubs.get(previewClubId) ?? null) : null;
+      const ctx: PluginBackendKontext = {
+        pluginId: manifest.id,
+        manifest,
+        db,
+        coreAdmin,
+        selfServiceStorage:
+          mode === 'account'
+            ? createSelfServiceScopeFor(`user:${previewAccountUser.uuid}`)
+            : mode === 'club'
+              ? createSelfServiceScopeFor(`club:${previewClubId}`)
+              : undefined,
+        user: mode === 'system' ? sysadminUser : previewAccountUser,
+        locale: 'de',
+        club: activeClub ? { ...activeClub, speicher: { ...activeClub.speicher } } : null,
+        team: null,
+        isReadOnly: false,
+        clubRolle: mode === 'club' ? 'CLUB_ADMIN' : null,
+        effektiveTeamRolle: null,
+        userGroups: [],
+        hasPermission: (p) => manifest.permissions.includes(p),
+        hasApprovedCapability: (c) => approvedCaps.has(c),
+      };
+
+      const res = await plugin.handleRequest!(
+        {
+          method: (init?.method ?? 'GET').toUpperCase(),
+          path: url.pathname,
+          scope: mode === 'account' ? 'user' : mode === 'club' ? 'club' : 'system',
+          params: {},
+          query,
+          body,
+        },
+        ctx
+      );
+
+      return new Response(JSON.stringify(res.body), {
+        status: res.status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
 
   return {
     sysadminUser,
-    apiFetch,
+    previewAccountUser,
+    getPreviewClub: () => clubs.get(previewClubId) ?? null,
+    apiFetchSystem: makeApiFetch('system'),
+    apiFetchAccount: makeApiFetch('account'),
+    apiFetchClub: makeApiFetch('club'),
     setDriversEnabled(enabled: boolean) {
       driversEnabled = enabled;
     },
     getCoreDefaultQuota: () => coreDefaultQuota,
   };
 }
+
+type PreviewPanelId = 'account-storage' | 'club-storage' | 'storage-overview' | 'storage-quotas';
 
 export function PreviewApp() {
   const runtimeRef = useRef<ReturnType<typeof createMockWorkbenchRuntime> | null>(null);
@@ -1045,9 +1359,7 @@ export function PreviewApp() {
   }
   const runtime = runtimeRef.current;
 
-  const [activePanel, setActivePanel] = useState<'storage-overview' | 'storage-quotas'>(
-    'storage-quotas'
-  );
+  const [activePanel, setActivePanel] = useState<PreviewPanelId>('account-storage');
   const [locale, setLocale] = useState<UnterstuetzteSprache>('de');
   const [themeMode, setThemeMode] = useState<'dark' | 'light'>('dark');
   const [driversActive, setDriversActive] = useState(true);
@@ -1060,19 +1372,54 @@ export function PreviewApp() {
     setRefreshTick((n) => n + 1);
   }, [driversActive, runtime]);
 
-  const panelMeta = useMemo(
-    () =>
-      activePanel === 'storage-overview'
-        ? {
-            label: locale === 'en' ? 'Storage Overview & Drivers' : 'Speicher-Übersicht & Driver',
-            path: '/admin/system/storage-overview',
-          }
-        : {
-            label: locale === 'en' ? 'Storage Quotas' : 'Speicher-Quotas',
-            path: '/admin/system/storage-quotas',
-          },
-    [activePanel, locale]
-  );
+  const panelMeta = useMemo(() => {
+    switch (activePanel) {
+      case 'account-storage':
+        return {
+          section: locale === 'en' ? 'Account Settings' : 'Konto-Einstellungen',
+          label: locale === 'en' ? 'My Storage' : 'Mein Speicher',
+          path: '/settings/account/my-storage',
+          target: 'account' as const,
+          roleLabel: 'User (lukas.video)',
+          apiFetch: runtime.apiFetchAccount,
+          user: runtime.previewAccountUser,
+          club: null,
+        };
+      case 'club-storage':
+        return {
+          section: locale === 'en' ? 'Club Settings' : 'Vereins-Einstellungen',
+          label: locale === 'en' ? 'Club Storage' : 'Vereins-Speicher',
+          path: '/admin/club/club-storage',
+          target: 'club' as const,
+          roleLabel: 'CLUB_ADMIN (TSV Bergkirchen)',
+          apiFetch: runtime.apiFetchClub,
+          user: runtime.previewAccountUser,
+          club: runtime.getPreviewClub(),
+        };
+      case 'storage-overview':
+        return {
+          section: 'System Admin',
+          label: locale === 'en' ? 'Storage Overview & Drivers' : 'Speicher-Übersicht & Driver',
+          path: '/admin/system/storage-overview',
+          target: 'system' as const,
+          roleLabel: 'Sysadmin',
+          apiFetch: runtime.apiFetchSystem,
+          user: runtime.sysadminUser,
+          club: null,
+        };
+      default:
+        return {
+          section: 'System Admin',
+          label: locale === 'en' ? 'Storage Quotas' : 'Speicher-Quotas',
+          path: '/admin/system/storage-quotas',
+          target: 'system' as const,
+          roleLabel: 'Sysadmin',
+          apiFetch: runtime.apiFetchSystem,
+          user: runtime.sysadminUser,
+          club: null,
+        };
+    }
+  }, [activePanel, locale, runtime]);
 
   return (
     <div
@@ -1089,9 +1436,7 @@ export function PreviewApp() {
           aria-label="Breadcrumb"
           className="hidden items-center gap-2 text-xs text-sl-muted md:flex"
         >
-          <span className="whitespace-nowrap">System Admin</span>
-          <span aria-hidden="true">/</span>
-          <span className="whitespace-nowrap">Storage & Quotas</span>
+          <span className="whitespace-nowrap">{panelMeta.section}</span>
           <span aria-hidden="true">/</span>
           <span className="font-medium text-sl-heading whitespace-nowrap">{panelMeta.label}</span>
         </nav>
@@ -1108,7 +1453,42 @@ export function PreviewApp() {
       <div className="mx-auto flex max-w-[1440px]">
         {/* Sidebar Navigation (256px) */}
         <aside className="hidden w-64 shrink-0 border-r border-sl-border bg-sl-topbar/50 px-4 py-6 lg:block">
-          <div className="mb-3 px-3 text-xs font-medium text-sl-subtle">System Settings</div>
+          <div className="mb-2 px-3 text-xs font-medium text-sl-subtle">
+            {locale === 'en' ? 'Self-Service (BYO)' : 'Self-Service (BYO)'}
+          </div>
+          <nav className="space-y-1">
+            <button
+              type="button"
+              onClick={() => setActivePanel('account-storage')}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm font-medium whitespace-nowrap transition-colors ${
+                activePanel === 'account-storage'
+                  ? 'bg-sl-elevated text-sl-heading'
+                  : 'text-sl-muted hover:bg-sl-surface hover:text-sl-heading'
+              }`}
+            >
+              <HardDrive className="h-4 w-4 shrink-0 text-sl-accent" />
+              <span className="truncate">
+                {locale === 'en' ? 'My Storage' : 'Mein Speicher'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActivePanel('club-storage')}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm font-medium whitespace-nowrap transition-colors ${
+                activePanel === 'club-storage'
+                  ? 'bg-sl-elevated text-sl-heading'
+                  : 'text-sl-muted hover:bg-sl-surface hover:text-sl-heading'
+              }`}
+            >
+              <Building2 className="h-4 w-4 shrink-0 text-sl-accent" />
+              <span className="truncate">
+                {locale === 'en' ? 'Club Storage' : 'Vereins-Speicher'}
+              </span>
+            </button>
+          </nav>
+
+          <div className="mt-6 mb-2 px-3 text-xs font-medium text-sl-subtle">System Settings</div>
           <nav className="space-y-1">
             <button
               type="button"
@@ -1149,7 +1529,9 @@ export function PreviewApp() {
             <div className="space-y-2 px-3 text-xs text-sl-muted">
               <div className="flex items-center gap-1.5">
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-sl-success-text" />
-                <span>Sysadmin · SDK {manifest.sdkVersion}</span>
+                <span className="truncate">
+                  {panelMeta.roleLabel} · SDK {manifest.sdkVersion}
+                </span>
               </div>
               <div className="font-mono text-[11px] text-sl-subtle">{panelMeta.path}</div>
               <button
@@ -1187,40 +1569,39 @@ export function PreviewApp() {
         {/* Main Viewport */}
         <main className="min-w-0 flex-1 px-5 py-6 sm:px-8 lg:px-10">
           {/* Mobile Panel Switcher */}
-          <div className="mb-6 flex items-center gap-2 lg:hidden">
-            <button
-              type="button"
-              onClick={() => setActivePanel('storage-overview')}
-              className={`rounded-lg px-3 py-2 text-xs font-medium whitespace-nowrap ${
-                activePanel === 'storage-overview'
-                  ? 'bg-sl-elevated text-sl-heading'
-                  : 'border border-sl-border text-sl-muted'
-              }`}
-            >
-              {locale === 'en' ? 'Overview & Drivers' : 'Übersicht & Driver'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActivePanel('storage-quotas')}
-              className={`rounded-lg px-3 py-2 text-xs font-medium whitespace-nowrap ${
-                activePanel === 'storage-quotas'
-                  ? 'bg-sl-elevated text-sl-heading'
-                  : 'border border-sl-border text-sl-muted'
-              }`}
-            >
-              {locale === 'en' ? 'Storage Quotas' : 'Speicher-Quotas'}
-            </button>
+          <div className="mb-6 flex flex-wrap items-center gap-2 lg:hidden">
+            {(
+              [
+                { id: 'account-storage', label: locale === 'en' ? 'My Storage' : 'Mein Speicher' },
+                { id: 'club-storage', label: locale === 'en' ? 'Club Storage' : 'Verein' },
+                { id: 'storage-overview', label: locale === 'en' ? 'Drivers' : 'Driver' },
+                { id: 'storage-quotas', label: locale === 'en' ? 'Quotas' : 'Quotas' },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActivePanel(item.id)}
+                className={`rounded-lg px-3 py-2 text-xs font-medium whitespace-nowrap ${
+                  activePanel === item.id
+                    ? 'bg-sl-elevated text-sl-heading'
+                    : 'border border-sl-border text-sl-muted'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
 
           <StorageSettingsPanels
             key={`${activePanel}-${refreshTick}`}
             panelId={activePanel}
-            target="system"
-            club={null}
+            target={panelMeta.target}
+            club={panelMeta.club}
             team={null}
-            user={runtime.sysadminUser}
+            user={panelMeta.user}
             locale={locale}
-            apiFetch={runtime.apiFetch}
+            apiFetch={panelMeta.apiFetch}
             onContextRefresh={async () => {
               // Core-Kontext-Refresh im Preview bereits über gemeinsamen State aktuell
             }}

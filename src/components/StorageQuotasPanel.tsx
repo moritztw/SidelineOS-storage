@@ -173,7 +173,11 @@ export function StorageQuotasPanel({
     () =>
       drivers.flatMap((driver) =>
         driver.nodes
-          .filter((node) => node.status === 'ACTIVE')
+          .filter(
+            (node) =>
+              node.status === 'ACTIVE' &&
+              (!node.ownerScope || node.ownerScope === 'system')
+          )
           .map((node) => ({
             driverLabel: driver.label,
             qualifiedNodeId: node.qualifiedNodeId,

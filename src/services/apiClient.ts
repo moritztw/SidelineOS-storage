@@ -1,4 +1,9 @@
-import type { BenutzerSpeicherStatus, ClubSpeicherStatus } from '@sidelineos/plugin-sdk';
+import type {
+  BenutzerSpeicherStatus,
+  ClubSpeicherStatus,
+  StorageDriverNodeDescriptor,
+  TeamSpeicherStatus,
+} from '@sidelineos/plugin-sdk';
 import type {
   ApplyDefaultQuotaResult,
   CleanupProcessResult,
@@ -12,9 +17,14 @@ import type {
   QuotaPolicyUpdateInput,
   QuotaUpdateInput,
   ReconcileClubUsageResult,
+  ReconcileTeamUsageResult,
   ReconcileUserUsageResult,
+  SelfServiceActivateResultDTO,
+  SelfServiceOverviewDTO,
+  SelfServiceTestResultDTO,
   StorageJobRunDTO,
   StorageQuotaPolicyDTO,
+  TeamStorageOverviewDTO,
   UserStorageOverviewDTO,
 } from '../types/storage';
 
@@ -347,6 +357,83 @@ export function createStorageApiClient(apiFetch: ApiFetchFn) {
       );
       return data.jobs ?? [];
     },
+
+    // ---- Self-Service BYO Storage (Account & Club Scope) ----
+    getSelfServiceOverview: () => request<SelfServiceOverviewDTO>('/self-service/overview'),
+
+    testSelfServiceNode: (input: { driverId: string; config: Record<string, unknown> }) =>
+      request<SelfServiceTestResultDTO>('/self-service/test', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
+
+    upsertSelfServiceNode: (input: {
+      driverId: string;
+      nodeId?: string;
+      label: string;
+      config: Record<string, unknown>;
+    }) =>
+      request<{ node: StorageDriverNodeDescriptor }>('/self-service/nodes', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
+
+    deleteSelfServiceNode: (qualifiedNodeId: string) =>
+      request<{ deleted: boolean; qualifiedNodeId: string }>(
+        `/self-service/nodes/${encodeURIComponent(qualifiedNodeId)}`,
+        { method: 'DELETE' }
+      ),
+
+    activateSelfServiceNode: (input: {
+      targetQualifiedNodeId: string;
+      migrateExisting?: boolean;
+      cleanupDelayMinutes?: number;
+    }) =>
+      request<SelfServiceActivateResultDTO>('/self-service/activate', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
+
+    // ---- Club-Scope: Team-Unterkontingente ----
+    listSelfServiceTeams: async (): Promise<TeamStorageOverviewDTO[]> => {
+      const data = await request<{ teams?: TeamStorageOverviewDTO[] }>('/self-service/teams');
+      return Array.isArray(data.teams) ? data.teams : [];
+    },
+
+    setSelfServiceTeamQuota: (teamId: string, input: QuotaUpdateInput) =>
+      request<{ teamId: string; speicher: TeamSpeicherStatus }>(
+        `/self-service/teams/${encodeURIComponent(teamId)}/quota`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(input),
+        }
+      ),
+
+    // ---- Sysadmin: Team-Unterkontingente ----
+    listClubTeams: async (clubId: string): Promise<TeamStorageOverviewDTO[]> => {
+      const data = await request<{ teams?: TeamStorageOverviewDTO[] }>(
+        `/clubs/${encodeURIComponent(clubId)}/teams`
+      );
+      return Array.isArray(data.teams) ? data.teams : [];
+    },
+
+    setTeamQuota: (teamId: string, input: QuotaUpdateInput) =>
+      request<{ teamId: string; speicher: TeamSpeicherStatus }>(
+        `/teams/${encodeURIComponent(teamId)}/quota`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(input),
+        }
+      ),
+
+    reconcileTeamUsage: (clubId: string, teamId: string, nodeId?: string) =>
+      request<ReconcileTeamUsageResult>(
+        `/clubs/${encodeURIComponent(clubId)}/teams/${encodeURIComponent(teamId)}/reconcile`,
+        {
+          method: 'POST',
+          body: JSON.stringify(nodeId ? { nodeId } : {}),
+        }
+      ),
   };
 }
 

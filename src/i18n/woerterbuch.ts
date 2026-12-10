@@ -66,6 +66,10 @@ export interface StorageWoerterbuch {
   colTime: string;
   scopeClubLabel: string;
   scopeUserLabel: string;
+  scopeTeamLabel: string;
+  nodeScopeSystem: string;
+  nodeScopeByoPrefix: string;
+  driverCapabilitySelfService: string;
   jobReconcile: string;
   jobMigrate: string;
   jobCleanup: string;
@@ -145,6 +149,67 @@ export interface StorageWoerterbuch {
   capabilitiesTitle: string;
   capabilityApproved: string;
   capabilityPending: string;
+  // Self-Service BYO Storage & Club Team Sub-Quotas
+  selfServiceAccountTitle: string;
+  selfServiceAccountSubtitle: string;
+  selfServiceClubTitle: string;
+  selfServiceClubSubtitle: string;
+  selfServiceStatusTitle: string;
+  selfServiceModeSystem: string;
+  selfServiceModeByo: string;
+  selfServiceActiveNodeLabel: string;
+  selfServiceUsedLabel: string;
+  selfServiceQuotaLabel: string;
+  selfServiceByoLimitHint: string;
+  selfServiceSystemDisabledHint: string;
+  selfServiceSwitchToSystem: string;
+  selfServiceSwitchToSystemMigrate: string;
+  selfServiceSwitching: string;
+  selfServiceOwnNodesTitle: string;
+  selfServiceOwnNodesDesc: string;
+  selfServiceNoOwnNodes: string;
+  selfServiceActiveBadge: string;
+  selfServiceActivateAction: string;
+  selfServiceActivateMigrateAction: string;
+  selfServiceDeleteConfirm: string;
+  selfServiceWizardTitle: string;
+  selfServiceWizardDesc: string;
+  selfServiceNoDriversTitle: string;
+  selfServiceNoDriversBody: string;
+  selfServiceDriverLabel: string;
+  selfServiceNodeLabelInput: string;
+  selfServiceNodeLabelPlaceholder: string;
+  selfServiceTestConnection: string;
+  selfServiceTesting: string;
+  selfServiceTestOk: string;
+  selfServiceTestFailed: string;
+  selfServiceActivateAfterSave: string;
+  selfServiceMigrateOnActivate: string;
+  selfServiceMigrateHint: string;
+  selfServiceSaveNode: string;
+  selfServiceSaveAndActivate: string;
+  selfServiceNodeSaved: string;
+  selfServiceNodeActivated: string;
+  selfServiceNodeMigrated: string;
+  selfServiceNodeDeleted: string;
+  selfServiceShowSecret: string;
+  selfServiceHideSecret: string;
+  clubTeamsTitle: string;
+  clubTeamsDesc: string;
+  clubTeamsEmpty: string;
+  clubTeamsUnsupportedHint: string;
+  clubTeamsColTeam: string;
+  clubTeamsColStatus: string;
+  clubTeamsColUsed: string;
+  clubTeamsColSubQuota: string;
+  clubTeamsInheritedPool: string;
+  clubTeamsEditQuota: string;
+  clubTeamsModePool: string;
+  clubTeamsModeDisabled: string;
+  clubTeamsModeLimited: string;
+  clubTeamsQuotaSaved: string;
+  clubTeamsStatusActive: string;
+  clubTeamsStatusArchived: string;
 }
 
 const DE: StorageWoerterbuch = {
@@ -182,6 +247,7 @@ const DE: StorageWoerterbuch = {
   noNodesYet: 'Derzeit melden die registrierten Driver noch keine konfigurierten Nodes.',
   driverCapabilityPresign: 'Direkt-Presign',
   driverCapabilityMultipart: 'Multipart-Upload',
+  driverCapabilitySelfService: 'BYO Self-Service',
   supported: 'Unterstützt',
   unsupported: 'Nicht unterstützt',
   defaultNodeBadge: 'Standard-Node',
@@ -220,6 +286,9 @@ const DE: StorageWoerterbuch = {
   colTime: 'Zeitpunkt',
   scopeClubLabel: 'Verein',
   scopeUserLabel: 'Benutzer',
+  scopeTeamLabel: 'Team',
+  nodeScopeSystem: 'System',
+  nodeScopeByoPrefix: 'BYO',
   jobReconcile: 'Abgleich',
   jobMigrate: 'Migration',
   jobCleanup: 'Cleanup',
@@ -311,6 +380,76 @@ const DE: StorageWoerterbuch = {
   capabilitiesTitle: 'Privilegierte Capabilities',
   capabilityApproved: 'Freigegeben',
   capabilityPending: 'Ausstehend',
+  selfServiceAccountTitle: 'Mein Speicher',
+  selfServiceAccountSubtitle:
+    'Verwalte deinen persönlichen Speicherpool oder binde einen eigenen S3-kompatiblen Speicher (Bring Your Own Storage) an.',
+  selfServiceClubTitle: 'Vereins-Speicher',
+  selfServiceClubSubtitle:
+    'Verwalte den Vereins-Speicher, binde eigenen S3-Speicher (BYO) an und steuere optionale Unterkontingente für Teams.',
+  selfServiceStatusTitle: 'Aktiver Speicherstatus',
+  selfServiceModeSystem: 'System-Speicher',
+  selfServiceModeByo: 'Eigener Speicher (BYO)',
+  selfServiceActiveNodeLabel: 'Aktiver Node',
+  selfServiceUsedLabel: 'Belegt',
+  selfServiceQuotaLabel: 'System-Kontingent',
+  selfServiceByoLimitHint:
+    'Uploads laufen über deinen eigenen Speicher-Node. Das zentrale System-Hard-Limit greift dabei nicht; dein Verbrauch bleibt zur Übersicht erfasst.',
+  selfServiceSystemDisabledHint:
+    'System-Uploads sind aktuell auf 0 MB begrenzt. Du kannst dennoch einen eigenen Speicher-Node anbinden und sofort aktivieren.',
+  selfServiceSwitchToSystem: 'Auf System-Speicher wechseln',
+  selfServiceSwitchToSystemMigrate: 'Mit Migration auf System wechseln',
+  selfServiceSwitching: 'Wechsle Speicher…',
+  selfServiceOwnNodesTitle: 'Eigene Speicher-Nodes',
+  selfServiceOwnNodesDesc:
+    'Nur für diesen Kontext sichtbare und isolierte BYO-Nodes. Zugangsdaten werden im Driver verschlüsselt gespeichert.',
+  selfServiceNoOwnNodes: 'Noch kein eigener Speicher-Node eingerichtet.',
+  selfServiceActiveBadge: 'Aktiv',
+  selfServiceActivateAction: 'Aktivieren',
+  selfServiceActivateMigrateAction: 'Mit Migration aktivieren',
+  selfServiceDeleteConfirm: 'Node endgültig entfernen?',
+  selfServiceWizardTitle: 'Eigenen Speicher-Node anbinden',
+  selfServiceWizardDesc:
+    'Teste die Verbindung vor dem Speichern. Geheimnisse werden nach dem Speichern nie im Klartext zurückgegeben.',
+  selfServiceNoDriversTitle: 'Kein Self-Service-Storage-Driver verfügbar',
+  selfServiceNoDriversBody:
+    'Derzeit unterstützt kein registrierter Storage-Driver die Selbstverwaltung eigener Speicher-Nodes. Wende dich bei Bedarf an die Systemadministration.',
+  selfServiceDriverLabel: 'Speicher-Driver',
+  selfServiceNodeLabelInput: 'Anzeigename',
+  selfServiceNodeLabelPlaceholder: 'z. B. Mein Cloudflare R2 Bucket',
+  selfServiceTestConnection: 'Verbindung testen',
+  selfServiceTesting: 'Prüfe Verbindung…',
+  selfServiceTestOk: 'Verbindung erfolgreich',
+  selfServiceTestFailed: 'Verbindung fehlgeschlagen',
+  selfServiceActivateAfterSave: 'Nach dem Speichern direkt als aktiven Speicher nutzen',
+  selfServiceMigrateOnActivate: 'Bestehende Dateien verifiziert auf den neuen Node migrieren',
+  selfServiceMigrateHint:
+    'Vorhandene Dateien werden per Stream kopiert, verifiziert und danach verzögert auf dem Quell-Node bereinigt.',
+  selfServiceSaveNode: 'Node speichern',
+  selfServiceSaveAndActivate: 'Speichern & aktivieren',
+  selfServiceNodeSaved: 'Speicher-Node gespeichert.',
+  selfServiceNodeActivated: 'Aktiver Speicher-Node umgestellt.',
+  selfServiceNodeMigrated: 'Speicher-Node umgestellt und bestehende Dateien verifiziert migriert.',
+  selfServiceNodeDeleted: 'Speicher-Node entfernt.',
+  selfServiceShowSecret: 'Anzeigen',
+  selfServiceHideSecret: 'Verbergen',
+  clubTeamsTitle: 'Team-Unterkontingente',
+  clubTeamsDesc:
+    'Optionale Obergrenzen pro Team innerhalb des Vereins-Speichers. Ohne eigenes Limit nutzt ein Team den gemeinsamen Vereins-Pool.',
+  clubTeamsEmpty: 'In diesem Verein sind derzeit keine Teams vorhanden.',
+  clubTeamsUnsupportedHint:
+    'Team-Unterkontingente erfordern eine SidelineOS-Core-Version mit Team-Quota-Unterstützung.',
+  clubTeamsColTeam: 'Team',
+  clubTeamsColStatus: 'Status',
+  clubTeamsColUsed: 'Belegt',
+  clubTeamsColSubQuota: 'Unterkontingent',
+  clubTeamsInheritedPool: 'Vereins-Pool (kein Limit)',
+  clubTeamsEditQuota: 'Limit ändern',
+  clubTeamsModePool: 'Vereins-Pool',
+  clubTeamsModeDisabled: 'Gesperrt (0 MB)',
+  clubTeamsModeLimited: 'Eigenes Limit',
+  clubTeamsQuotaSaved: 'Team-Unterkontingent gespeichert.',
+  clubTeamsStatusActive: 'Aktiv',
+  clubTeamsStatusArchived: 'Archiviert',
 };
 
 const EN: StorageWoerterbuch = {
@@ -348,6 +487,7 @@ const EN: StorageWoerterbuch = {
   noNodesYet: 'No configured nodes are reported by the registered drivers yet.',
   driverCapabilityPresign: 'Direct Presign',
   driverCapabilityMultipart: 'Multipart Upload',
+  driverCapabilitySelfService: 'BYO Self-Service',
   supported: 'Supported',
   unsupported: 'Not supported',
   defaultNodeBadge: 'Default Node',
@@ -386,6 +526,9 @@ const EN: StorageWoerterbuch = {
   colTime: 'Timestamp',
   scopeClubLabel: 'Club',
   scopeUserLabel: 'User',
+  scopeTeamLabel: 'Team',
+  nodeScopeSystem: 'System',
+  nodeScopeByoPrefix: 'BYO',
   jobReconcile: 'Reconcile',
   jobMigrate: 'Migration',
   jobCleanup: 'Cleanup',
@@ -477,6 +620,76 @@ const EN: StorageWoerterbuch = {
   capabilitiesTitle: 'Privileged Capabilities',
   capabilityApproved: 'Approved',
   capabilityPending: 'Pending',
+  selfServiceAccountTitle: 'My Storage',
+  selfServiceAccountSubtitle:
+    'Manage your personal storage pool or connect your own S3-compatible storage bucket (Bring Your Own Storage).',
+  selfServiceClubTitle: 'Club Storage',
+  selfServiceClubSubtitle:
+    'Manage club storage, connect your own S3 storage (BYO), and configure optional team sub-quotas.',
+  selfServiceStatusTitle: 'Active Storage Status',
+  selfServiceModeSystem: 'System Storage',
+  selfServiceModeByo: 'Own Storage (BYO)',
+  selfServiceActiveNodeLabel: 'Active Node',
+  selfServiceUsedLabel: 'Used',
+  selfServiceQuotaLabel: 'System Quota',
+  selfServiceByoLimitHint:
+    'Uploads go directly to your own storage node. The central system hard limit does not block uploads; usage remains tracked for visibility.',
+  selfServiceSystemDisabledHint:
+    'System uploads are currently limited to 0 MB. You can still connect and activate your own storage node right away.',
+  selfServiceSwitchToSystem: 'Switch to System Storage',
+  selfServiceSwitchToSystemMigrate: 'Switch & Migrate to System',
+  selfServiceSwitching: 'Switching storage…',
+  selfServiceOwnNodesTitle: 'Own Storage Nodes',
+  selfServiceOwnNodesDesc:
+    'Isolated BYO nodes visible exclusively to this scope. Credentials are encrypted inside the driver.',
+  selfServiceNoOwnNodes: 'No custom storage node configured yet.',
+  selfServiceActiveBadge: 'Active',
+  selfServiceActivateAction: 'Activate',
+  selfServiceActivateMigrateAction: 'Activate & Migrate',
+  selfServiceDeleteConfirm: 'Permanently remove this node?',
+  selfServiceWizardTitle: 'Connect Own Storage Node',
+  selfServiceWizardDesc:
+    'Test the connection before saving. Secrets are never returned in plaintext after saving.',
+  selfServiceNoDriversTitle: 'No Self-Service Storage Driver Available',
+  selfServiceNoDriversBody:
+    'No registered storage driver currently supports self-service storage nodes. Contact your system administrator if needed.',
+  selfServiceDriverLabel: 'Storage Driver',
+  selfServiceNodeLabelInput: 'Display Name',
+  selfServiceNodeLabelPlaceholder: 'e.g. My Cloudflare R2 Bucket',
+  selfServiceTestConnection: 'Test Connection',
+  selfServiceTesting: 'Testing connection…',
+  selfServiceTestOk: 'Connection succeeded',
+  selfServiceTestFailed: 'Connection failed',
+  selfServiceActivateAfterSave: 'Activate immediately after saving',
+  selfServiceMigrateOnActivate: 'Verify and migrate existing files to the new node',
+  selfServiceMigrateHint:
+    'Existing files are streamed, verified via statObject, and cleaned up on the source node after a safety delay.',
+  selfServiceSaveNode: 'Save Node',
+  selfServiceSaveAndActivate: 'Save & Activate',
+  selfServiceNodeSaved: 'Storage node saved.',
+  selfServiceNodeActivated: 'Active storage node updated.',
+  selfServiceNodeMigrated: 'Storage node updated and existing files migrated with verification.',
+  selfServiceNodeDeleted: 'Storage node removed.',
+  selfServiceShowSecret: 'Show',
+  selfServiceHideSecret: 'Hide',
+  clubTeamsTitle: 'Team Sub-Quotas',
+  clubTeamsDesc:
+    'Optional per-team ceilings inside the club storage pool. Without a dedicated limit, teams share the club pool.',
+  clubTeamsEmpty: 'There are currently no teams in this club.',
+  clubTeamsUnsupportedHint:
+    'Team sub-quotas require a SidelineOS-Core version with team quota support.',
+  clubTeamsColTeam: 'Team',
+  clubTeamsColStatus: 'Status',
+  clubTeamsColUsed: 'Used',
+  clubTeamsColSubQuota: 'Sub-Quota',
+  clubTeamsInheritedPool: 'Club Pool (No Limit)',
+  clubTeamsEditQuota: 'Edit Limit',
+  clubTeamsModePool: 'Club Pool',
+  clubTeamsModeDisabled: 'Disabled (0 MB)',
+  clubTeamsModeLimited: 'Custom Limit',
+  clubTeamsQuotaSaved: 'Team sub-quota saved.',
+  clubTeamsStatusActive: 'Active',
+  clubTeamsStatusArchived: 'Archived',
 };
 
 export function getWoerterbuch(locale: UnterstuetzteSprache): StorageWoerterbuch {

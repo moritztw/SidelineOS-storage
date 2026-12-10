@@ -48,6 +48,28 @@ export function validateUserUuid(raw: unknown): string {
   return value;
 }
 
+export function validateTeamId(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || !CLUB_ID_REGEX.test(value)) {
+    throw new StorageValidationError(
+      'Ungültige Team-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich.',
+      'INVALID_TEAM_ID'
+    );
+  }
+  return value;
+}
+
+export function validateByoNodeLabel(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (value.length < 2 || value.length > 80) {
+    throw new StorageValidationError(
+      'Bitte gib eine Bezeichnung zwischen 2 und 80 Zeichen für deinen Speicher-Node an.',
+      'INVALID_NODE_LABEL'
+    );
+  }
+  return value;
+}
+
 export function validateDriverId(raw: unknown): string {
   const value = typeof raw === 'string' ? raw.trim() : '';
   if (!value || !DRIVER_ID_REGEX.test(value)) {
@@ -231,6 +253,10 @@ export function validateUserQuotaParams(body: Record<string, unknown>): Validate
   return validateScopeQuotaParams(body, { allowZero: true });
 }
 
+export function validateTeamQuotaParams(body: Record<string, unknown>): ValidatedScopeQuotaParams {
+  return validateScopeQuotaParams(body, { allowZero: true });
+}
+
 export interface ValidatedQuotaPolicyParams {
   defaultQuotaBytes?: number | null;
   hasDefaultQuotaBytes: boolean;
@@ -331,4 +357,17 @@ export function validateCleanupDelayMinutes(raw: unknown, fallback = 60): number
     );
   }
   return n;
+}
+
+/**
+ * Entfernt bekannte Secret-Werte aus Fehlermeldungen, bevor diese an Clients oder Job-Logs gelangen.
+ */
+export function redactSecretsInText(text: string, secretValues: readonly string[]): string {
+  let sanitized = text;
+  for (const secret of secretValues) {
+    if (secret && secret.length >= 4) {
+      sanitized = sanitized.split(secret).join('••••');
+    }
+  }
+  return sanitized;
 }

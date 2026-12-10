@@ -12,6 +12,14 @@ import { manifest } from './manifest';
 import { formatQualifiedNodeId, StorageRouterError } from './services/driverContract';
 import { StorageDriverRouter, type StorageDriverRouterOptions } from './services/driverRouter';
 import {
+  activateSelfServiceNode,
+  buildSelfServiceOverview,
+  deleteSelfServiceNode,
+  resolveSelfServiceContext,
+  testSelfServiceNodeConfig,
+  upsertSelfServiceNode,
+} from './services/selfServiceOperations';
+import {
   applyDefaultQuotaToClubs,
   countCleanupQueue,
   getExplicitUnlimitedClubIds,
@@ -24,6 +32,7 @@ import {
   migrateUserBetweenNodes,
   processCleanupQueue,
   reconcileClubStorageUsage,
+  reconcileTeamStorageUsage,
   reconcileUserStorageUsage,
   removeCleanupQueueEntry,
   setClubQuotaWithOverride,
@@ -41,6 +50,8 @@ import {
   validateNodeIdSegment,
   validateQualifiedNodeId,
   validateQuotaPolicyParams,
+  validateTeamId,
+  validateTeamQuotaParams,
   validateUserQuotaParams,
   validateUserQuotaPolicyParams,
   validateUserUuid,
@@ -51,6 +62,7 @@ import type {
   DriverOverviewDTO,
   DriversOverviewResponseDTO,
   PluginStatusDTO,
+  TeamStorageOverviewDTO,
   UserStorageOverviewDTO,
 } from './types/storage';
 
@@ -135,18 +147,7 @@ export function createStorageBackendPlugin(
     req: PluginBackendAnfrage,
     ctx: PluginBackendKontext
   ): Promise<PluginBackendAntwort> => {
-    // 1) Strikte System-Scope- & Sysadmin-Prüfung auf allen Endpunkten
-    if (req.scope !== 'system' || !ctx.user?.istSysadmin) {
-      return {
-        status: 403,
-        body: {
-          fehler: 'Zugriff verweigert: Nur Sysadmins im System-Scope dürfen Storage-Verwaltungsrouten aufrufen.',
-          code: 'SYSADMIN_REQUIRED',
-        },
-      };
-    }
-
-    // Kontext für StorageProviderAdapter-Delegation aktuell halten
+    // Kontext für StorageProviderAdapter- & Self-Service-Delegation aktuell halten
     router.bindContext({
       db: ctx.db,
       storageDrivers: ctx.coreAdmin?.storageDrivers ?? router.getDriversScope(),
@@ -156,6 +157,175 @@ export function createStorageBackendPlugin(
     const path = normalizePath(req.path);
 
     try {
+      // ======================================================================
+      // Self-Service-BYO-Storage & Club-Team-Quotas (`user`- und `club`-Scope)
+      // ======================================================================
+      if (path === '/self-service' || path.startsWith('/self-service/')) {
+        const selfScope = resolveSelfServiceContext(req, ctx);
+
+        if (method === 'GET' && path === '/self-service/overview') {
+          const overview = await buildSelfServiceOverview({ scope: selfScope, router });
+          return { status: 200, body: overview };
+        }
+
+        if (method === 'POST' && path === '/self-service/test') {
+          const body = asBodyObject(req.body);
+          const config = asBodyObject(body.config);
+          const result = await testSelfServiceNodeConfig({
+            scope: selfScope,
+            driverId: body.driverId,
+            config,
+            router,
+          });
+          return { status: 200, body: result };
+        }
+
+        if (method === 'POST' && path === '/self-service/nodes') {
+          const body = asBodyObject(req.body);
+          const config = asBodyObject(body.config);
+          const node = await upsertSelfServiceNode({
+            scope: selfScope,
+            driverId: body.driverId,
+            nodeId: body.nodeId,
+            label: body.label,
+            config,
+            router,
+          });
+          return { status: 201, body: { node } };
+        }
+
+        const selfDeleteMatch = path.match(/^\/self-service\/nodes\/([^/]+)$/);
+        if (method === 'DELETE' && selfDeleteMatch) {
+          const qualifiedNodeId = decodeURIComponent(selfDeleteMatch[1]);
+          const result = await deleteSelfServiceNode({
+            scope: selfScope,
+            qualifiedNodeId,
+            router,
+          });
+          return { status: 200, body: result };
+        }
+
+        if (method === 'POST' && path === '/self-service/activate') {
+          const body = asBodyObject(req.body);
+          const targetQualifiedNodeId = body.targetQualifiedNodeId ?? body.nodeId ?? 'default';
+          const migrateExisting = body.migrateExisting === true;
+          const cleanupDelayMinutes = validateCleanupDelayMinutes(body.cleanupDelayMinutes, 60);
+          const result = await activateSelfServiceNode({
+            scope: selfScope,
+            targetQualifiedNodeId,
+            migrateExisting,
+            cleanupDelayMinutes,
+            isSysadmin: Boolean(ctx.user?.istSysadmin),
+            db: ctx.db,
+            router,
+            coreAdmin: ctx.coreAdmin,
+          });
+          return { status: 200, body: result };
+        }
+
+        // ---- Club-Scope: Team-Unterkontingente (Issue #1 / Handshake 2.5) ----
+        if (method === 'GET' && path === '/self-service/teams') {
+          if (selfScope.scopeType !== 'club') {
+            return {
+              status: 403,
+              body: {
+                fehler: 'Team-Unterkontingente sind nur im Vereinskontext verfügbar.',
+                code: 'CLUB_SCOPE_REQUIRED',
+              },
+            };
+          }
+          if (!ctx.coreAdmin?.storageQuota?.listTeamStorages) {
+            return {
+              status: 501,
+              body: {
+                fehler:
+                  'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.listTeamStorages` noch nicht.',
+                code: 'CORE_FEATURE_UNAVAILABLE',
+              },
+            };
+          }
+          const rawTeams = await ctx.coreAdmin.storageQuota.listTeamStorages(selfScope.targetId);
+          const teams: TeamStorageOverviewDTO[] = rawTeams.map((t) => ({
+            teamId: t.teamId,
+            clubId: t.clubId,
+            slug: t.slug,
+            name: t.name,
+            status: t.status,
+            quotaBytes: t.speicher.quotaBytes,
+            usedBytes: t.speicher.usedBytes,
+            softLimitPercent: t.speicher.softLimitPercent,
+            auslastungProzent: t.speicher.auslastungProzent,
+            softLimitErreicht: t.speicher.softLimitErreicht,
+            hardLimitErreicht: t.speicher.hardLimitErreicht,
+          }));
+          return { status: 200, body: { teams } };
+        }
+
+        const selfTeamQuotaMatch = path.match(/^\/self-service\/teams\/([^/]+)\/quota$/);
+        if (method === 'PUT' && selfTeamQuotaMatch) {
+          if (selfScope.scopeType !== 'club') {
+            return {
+              status: 403,
+              body: {
+                fehler: 'Team-Unterkontingente können nur im Vereinskontext bearbeitet werden.',
+                code: 'CLUB_SCOPE_REQUIRED',
+              },
+            };
+          }
+          if (!ctx.coreAdmin?.storageQuota?.setTeamQuota || !ctx.coreAdmin?.storageQuota?.listTeamStorages) {
+            return {
+              status: 501,
+              body: {
+                fehler:
+                  'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.setTeamQuota` noch nicht.',
+                code: 'CORE_FEATURE_UNAVAILABLE',
+              },
+            };
+          }
+          const teamId = validateTeamId(decodeURIComponent(selfTeamQuotaMatch[1]));
+          const clubTeams = await ctx.coreAdmin.storageQuota.listTeamStorages(selfScope.targetId);
+          if (!clubTeams.some((t) => t.teamId === teamId)) {
+            return {
+              status: 404,
+              body: {
+                fehler: `Team '${teamId}' wurde in diesem Verein nicht gefunden.`,
+                code: 'TEAM_NOT_FOUND',
+              },
+            };
+          }
+          const validated = validateTeamQuotaParams(asBodyObject(req.body));
+          const speicher = await ctx.coreAdmin.storageQuota.setTeamQuota(teamId, {
+            quotaBytes: validated.quotaBytes,
+            softLimitPercent: validated.softLimitPercent,
+          });
+          if (!speicher) {
+            return {
+              status: 404,
+              body: { fehler: `Team '${teamId}' wurde nicht gefunden.`, code: 'TEAM_NOT_FOUND' },
+            };
+          }
+          return { status: 200, body: { teamId, speicher } };
+        }
+
+        return {
+          status: 404,
+          body: { fehler: `Unbekannter Self-Service-Endpunkt: ${method} ${path}`, code: 'NOT_FOUND' },
+        };
+      }
+
+      // ======================================================================
+      // Strikte System-Scope- & Sysadmin-Prüfung auf allen Admin-Endpunkten
+      // ======================================================================
+      if (req.scope !== 'system' || !ctx.user?.istSysadmin) {
+        return {
+          status: 403,
+          body: {
+            fehler: 'Zugriff verweigert: Nur Sysadmins im System-Scope dürfen Storage-Verwaltungsrouten aufrufen.',
+            code: 'SYSADMIN_REQUIRED',
+          },
+        };
+      }
+
       // ---- GET /status ----
       if (method === 'GET' && path === '/status') {
         const [drivers, allNodes, cleanupCounts, policy] = await Promise.all([
@@ -205,6 +375,10 @@ export function createStorageBackendPlugin(
               const nodes = await adapter.listNodes();
               return {
                 ...info,
+                supportsSelfService: Boolean(adapter.supportsSelfService ?? info.supportsSelfService),
+                ...(adapter.configSchema ?? info.configSchema
+                  ? { configSchema: adapter.configSchema ?? info.configSchema }
+                  : {}),
                 nodes,
               };
             } catch (err) {
@@ -286,6 +460,21 @@ export function createStorageBackendPlugin(
 
         const body = asBodyObject(req.body);
         const validated = validateQuotaPolicyParams(body);
+        if (validated.hasDefaultQualifiedNodeId && validated.defaultQualifiedNodeId) {
+          const allNodes = await router.listAllNodes();
+          const matched = allNodes.find(
+            (n) => n.qualifiedNodeId === validated.defaultQualifiedNodeId
+          );
+          if (matched && matched.ownerScope && matched.ownerScope !== 'system') {
+            return {
+              status: 400,
+              body: {
+                fehler: 'Ein BYO-Node darf nicht als globaler System-Standard-Node gesetzt werden.',
+                code: 'INVALID_SYSTEM_NODE',
+              },
+            };
+          }
+        }
         const updated = await updateQuotaPolicy(ctx.db, validated, ctx.coreAdmin);
         return { status: 200, body: updated };
       }
@@ -303,6 +492,21 @@ export function createStorageBackendPlugin(
 
         const body = asBodyObject(req.body);
         const validated = validateUserQuotaPolicyParams(body);
+        if (validated.hasDefaultQualifiedNodeId && validated.defaultQualifiedNodeId) {
+          const allNodes = await router.listAllNodes();
+          const matched = allNodes.find(
+            (n) => n.qualifiedNodeId === validated.defaultQualifiedNodeId
+          );
+          if (matched && matched.ownerScope && matched.ownerScope !== 'system') {
+            return {
+              status: 400,
+              body: {
+                fehler: 'Ein BYO-Node darf nicht als globaler System-Standard-Node gesetzt werden.',
+                code: 'INVALID_SYSTEM_NODE',
+              },
+            };
+          }
+        }
         const updated = await updateUserQuotaPolicy(ctx.db, validated, ctx.coreAdmin);
         return { status: 200, body: updated };
       }
@@ -481,6 +685,101 @@ export function createStorageBackendPlugin(
           clubId,
           targetQualifiedNodeId,
           cleanupDelayMinutes,
+          db: ctx.db,
+          router,
+          coreAdmin: ctx.coreAdmin,
+        });
+        return { status: 200, body: result };
+      }
+
+      // ---- GET /clubs/:clubId/teams (Sysadmin: Team-Unterkontingente eines Vereins) ----
+      const clubTeamsMatch = path.match(/^\/clubs\/([^/]+)\/teams$/);
+      if (method === 'GET' && clubTeamsMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
+        if (capErr) return capErr;
+        if (!ctx.coreAdmin?.storageQuota?.listTeamStorages) {
+          return {
+            status: 501,
+            body: {
+              fehler:
+                'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.listTeamStorages` noch nicht.',
+              code: 'CORE_FEATURE_UNAVAILABLE',
+            },
+          };
+        }
+        const clubId = validateClubId(decodeURIComponent(clubTeamsMatch[1]));
+        const rawTeams = await ctx.coreAdmin.storageQuota.listTeamStorages(clubId);
+        const teams: TeamStorageOverviewDTO[] = rawTeams.map((t) => ({
+          teamId: t.teamId,
+          clubId: t.clubId,
+          slug: t.slug,
+          name: t.name,
+          status: t.status,
+          quotaBytes: t.speicher.quotaBytes,
+          usedBytes: t.speicher.usedBytes,
+          softLimitPercent: t.speicher.softLimitPercent,
+          auslastungProzent: t.speicher.auslastungProzent,
+          softLimitErreicht: t.speicher.softLimitErreicht,
+          hardLimitErreicht: t.speicher.hardLimitErreicht,
+        }));
+        return { status: 200, body: { teams } };
+      }
+
+      // ---- PUT /teams/:teamId/quota (Sysadmin: Team-Unterkontingent setzen) ----
+      const teamQuotaMatch = path.match(/^\/teams\/([^/]+)\/quota$/);
+      if (method === 'PUT' && teamQuotaMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
+        if (capErr) return capErr;
+        if (!ctx.coreAdmin?.storageQuota?.setTeamQuota) {
+          return {
+            status: 501,
+            body: {
+              fehler:
+                'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.setTeamQuota` noch nicht.',
+              code: 'CORE_FEATURE_UNAVAILABLE',
+            },
+          };
+        }
+        const teamId = validateTeamId(decodeURIComponent(teamQuotaMatch[1]));
+        const validated = validateTeamQuotaParams(asBodyObject(req.body));
+        const speicher = await ctx.coreAdmin.storageQuota.setTeamQuota(teamId, {
+          quotaBytes: validated.quotaBytes,
+          softLimitPercent: validated.softLimitPercent,
+        });
+        if (!speicher) {
+          return {
+            status: 404,
+            body: { fehler: `Team '${teamId}' wurde nicht gefunden.`, code: 'TEAM_NOT_FOUND' },
+          };
+        }
+        return { status: 200, body: { teamId, speicher } };
+      }
+
+      // ---- POST /clubs/:clubId/teams/:teamId/reconcile (Sysadmin: Team-Reconcile) ----
+      const teamReconcileMatch = path.match(/^\/clubs\/([^/]+)\/teams\/([^/]+)\/reconcile$/);
+      if (method === 'POST' && teamReconcileMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
+        if (capErr) return capErr;
+        if (!ctx.coreAdmin?.storageQuota) {
+          return {
+            status: 403,
+            body: {
+              fehler: 'Core-Admin-Scope `storageQuota` ist nicht verfügbar.',
+              code: 'CAPABILITY_REQUIRED',
+            },
+          };
+        }
+        const clubId = validateClubId(decodeURIComponent(teamReconcileMatch[1]));
+        const teamId = validateTeamId(decodeURIComponent(teamReconcileMatch[2]));
+        const body = asBodyObject(req.body);
+        const nodeIdOverride =
+          typeof body.nodeId === 'string' && body.nodeId.trim().length > 0
+            ? validateQualifiedNodeId(body.nodeId)
+            : undefined;
+        const result = await reconcileTeamStorageUsage({
+          clubId,
+          teamId,
+          nodeIdOverride,
           db: ctx.db,
           router,
           coreAdmin: ctx.coreAdmin,

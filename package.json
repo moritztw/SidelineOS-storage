@@ -1,8 +1,8 @@
 {
   "name": "sidelineos-storage",
   "private": true,
-  "version": "1.0.0",
-  "description": "Backend-agnostische Speicher-, Quota-, Migrations- und Datenhandling-Schicht für SidelineOS-Core v0.2.0 (SDK v2.0).",
+  "version": "0.3.0",
+  "description": "Backend-agnostische Speicher-, Quota-, Multi-Pool-, Standort- und Migrationsschicht für SidelineOS-Core v0.3.0 (SDK v3.0).",
   "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",

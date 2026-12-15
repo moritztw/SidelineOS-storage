@@ -1,43 +1,69 @@
-# SidelineOS Storage (`storage`)
+<p align="center">
+  <img src="docs/assets/sidelineos-logo.svg" alt="SidelineOS Logo" width="140" />
+</p>
 
-Backend-agnostisches Basis-Speicher-, Quota-, Migrations- und Datenhandling-Systemplugin für **SidelineOS-Core (`>= 0.2.0`, SDK `2.0`)**.
+# SidelineOS – Speicherverwaltung (`storage`)
 
-## Architektur
+> Teil des **[SidelineOS-Ökosystems](https://github.com/moritztw/SidelineOS)** · Kategorie: **`core`** · SDK: **`v3.0`**
 
-`SidelineOS-storage` registriert sich im Core als der zentrale `storage:provider` (`StorageProviderAdapter`, `providerId: 'storage'`) und abstrahiert sämtliche übergeordneten Speicherfunktionen über beliebige konkrete Driver-Plugins (`storage:driver`, z. B. `SidelineOS-storage-s3`):
+Backend-agnostischer Multi-Pool-Storage-Provider für SidelineOS Core v0.3.0. Das Plugin orchestriert alle registrierten Storage-Driver, verwaltet hierarchische Space- und Benutzer-Quotas, führt eine zentrale Objekt-Standort-Registry und ermöglicht verifizierte Voll- sowie feingranulare Einzel- und Datensatz-Migrationen.
 
-- **Globale Standard-Quota-Policies:** Getrennte Standard-Limits für Vereine (ab Werk `25 GB`) und Benutzer (ab Werk `0 MB` = Uploads gesperrt), inklusive Soft-Limit-`%`, Standard-Node und direkter Core-Synchronisation.
-- **Generisches Scope-Quota-Modell (`club:<id>` & `user:<uuid>`):** Einheitliche Verwaltung von Vereins- und persönlichen Benutzer-Speicherpools (inkl. `0 MB`, `MB`/`GB` und *Bewusst unbegrenzt*), Inline-Node-Zuweisung, paginiertem Verbrauchsabgleich (`clubs/<id>/` & `users/<uuid>/`) und verifizierter Cross-Driver-Migration.
-- **Driver-Orchestrierung & Adressierung:** Qualifizierte Node-Adressierung (`<driverId>:<nodeId>`, z. B. `s3:garage-eu-1`) sowie Legacy-Auflösung (`default` und eindeutige unqualifizierte Node-IDs).
-- **Theme-Engine-2.0-CSS-Isolation:** Gescoptes Tailwind-v4-Stylesheet unter `[data-sl-plugin="storage"]` ohne Host-Preflight und ohne `:root`-Token-Überschreibungen (Build-seitig geprüft).
-- **Zentrale Cleanup-Queue:** Driver-übergreifende Lösch-Queue mit exponentiellem Backoff (`[60, 300, 900, 3600, 21600, 86400]` Sekunden).
+---
 
-Dieses Plugin enthält bewusst **keine konkreten Storage-Driver** (kein AWS SDK, kein Local-Disk-Driver) — konkrete Backends werden ausschließlich über separate `StorageDriverAdapter`-Plugins angebunden.
+## Zielgruppen
 
-## Entwicklung & Skripte
+- **Trainer & Spieler:** Eigene S3-kompatible Speicher (BYO) im persönlichen Konto anbinden, mehrere Pools parallel nutzen und große Videos gezielt ins Archiv verschieben.
+- **Space- & Vereins-Admins:** Geerbte Pools, System-Speicher und mehrere BYO-Nodes eines Spaces zentral steuern, einzelne Datensätze migrieren und Kind-Space-Unterkontingente vergeben.
+- **System-Admins / Entwickler:** Driver-übergreifende Node-Orchestrierung, hierarchische 4-Stufen-Space-Quotas, Multi-Pool-Reconcile, Cleanup-Queue sowie 2-Ebenen-Migrations-APIs.
+
+## Abhängigkeiten & Schnittstellen
+
+### Abhängigkeiten
+| Abhängigkeit | Version / Typ | Pflicht | Beschreibung |
+|---|---|---|---|
+| `SidelineOS-core` | `>= 0.3.0` | Ja | Basis-Laufzeit & Unified Space Model |
+| `@sidelineos/plugin-sdk` | `^3.0.0` | Ja | SDK-Vertrag |
+| `SidelineOS-storage-s3` (o. ä. Driver) | `>= 0.3.0` | Empfohlen | Konkretes Speicher-Backend via `storage:driver` |
+
+### Bereitgestellte Endpunkte & Erweiterungspunkte (Ausgehend)
+| Typ | Pfad / Slot / URI | Beschreibung |
+|---|---|---|
+| Provider | `StorageProviderAdapter` (`storage:provider`) | Transparentes Multi-Pool-Routing (Presign, Stream, Multipart, Object-Locations & Migration) |
+| API (`user` / `space`) | `/self-service/overview`, `/self-service/locations`, `/self-service/migrate-objects`, `/self-service/nodes/*`, `/self-service/child-spaces/*` | Self-Service BYO-Verwaltung, Objekt-Explorer, Einzel-Migration & Kind-Space-Quotas |
+| API (`global`) | `/status`, `/drivers/*`, `/quota-policy`, `/spaces/*`, `/users/*`, `/copy-objects`, `/cleanup-queue/*`, `/jobs` | System-Admin-Orchestrierung, hierarchische Quotas, Reconcile & Cross-Scope-Kopie |
+| UI-Panels | `account-storage`, `space-storage`, `storage-overview`, `storage-quotas` | Account-, Space- und System-Admin-Panels |
+
+### Genutzte Core- & Plugin-Schnittstellen (Eingehend)
+| Capability / Hook | Pflicht | Zweck |
+|---|---|---|
+| `db:plugin-schema` | Ja | Isoliertes Schema `plugin_storage` (Policies, Overrides, `storage_object_locations`, Cleanup-Queue, Jobs) |
+| `storage:provider` | Ja | Registrierung als zentraler Storage-Provider am Core-Broker |
+| `core:storage-quota-manage` | Ja | Verwaltung globaler und individueller Space-, Kind-Space- & User-Quotas |
+| `core:storage-nodes-manage` | Ja | Zuweisung und Migration von Storage-Nodes für Spaces und Benutzer |
+| `core:org-manage` | Optional | Direktes Laden der Space-Hierarchie (`coreAdmin.org.listSpaces`) |
+
+## Schnellstart
 
 ```bash
-# Lokale Preview-Workbench auf Port 3000 (mit simulierten S3- & Vault-Drivern)
-npm run dev
-
-# TypeScript-Prüfung
+npm install
 npm run lint
-
-# Plugin-Bundles (dist/server.js, dist/client.js, dist/client.css) bauen
-npm run build:plugin
-
-# Automatisierte Testsuite ausführen
 npm test
-
-# Release-Archiv (build-release/storage.tar.gz + .sha256 + plugin.json) erzeugen
-npm run pack:plugin
+npm run build
 ```
 
-## Handshake-Spezifikationen
+## Dokumentation
 
-- **Eigene `storage:driver`-Plugins entwickeln:** [`docs/aistudio-handshakes/storage-driver-handshake.md`](docs/aistudio-handshakes/storage-driver-handshake.md)
-- **Self-Service BYO-Storage & Core-Erweiterungen (Issue #2):** [`docs/aistudio-handshakes/byo-storage-handshake.md`](docs/aistudio-handshakes/byo-storage-handshake.md)
+Die vollständige Dokumentation liegt direkt in diesem Repository unter [`docs/`](docs/):
+
+1. [01 – Überblick](docs/01-ueberblick.md)
+2. [02 – Nutzer Dokumentation](docs/02-nutzer-dokumentation.md)
+3. [03 – Administration](docs/03-administration.md)
+4. [04 – Entwicklung](docs/04-entwicklung.md)
+
+## Transparenzhinweis zur Entwicklung
+
+Dieses Repository wurde maßgeblich mit Unterstützung von KI-Werkzeugen entworfen und entwickelt. Der Quellcode wurde bisher nicht vollständig manuell Zeile für Zeile durch Menschen auditiert. Bitte prüfe sicherheitskritische Konfigurationen vor dem produktiven Einsatz und melde Fehler oder Sicherheitslücken gerne als GitHub Issue.
 
 ## Lizenz
 
-[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)
+Veröffentlicht unter der **GNU Affero General Public License v3.0 (AGPL-3.0)** – siehe [`LICENSE`](LICENSE).

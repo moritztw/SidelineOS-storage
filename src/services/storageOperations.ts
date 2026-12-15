@@ -1,26 +1,32 @@
 import type {
   BenutzerSpeicherStatus,
-  ClubSpeicherStatus,
   PluginCoreAdminScope,
   PluginDbScope,
   PluginSelfServiceStorageScope,
+  SpaceSpeicherStatus,
+  StorageDriverNodeDescriptor,
 } from '@sidelineos/plugin-sdk';
 import type {
   ApplyDefaultQuotaResult,
   CleanupProcessResult,
   CleanupQueueEntryDTO,
-  MigrateClubNodeResult,
+  CopyScopeObjectItemInput,
+  CopyScopeObjectsResult,
   MigrateScopeNodeResult,
+  MigrateScopeObjectsResult,
+  MigrateSpaceNodeResult,
   MigrateUserNodeResult,
-  ReconcileClubUsageResult,
   ReconcileScopeUsageResult,
-  ReconcileTeamUsageResult,
+  ReconcileSpaceUsageResult,
   ReconcileUserUsageResult,
   StorageJobRunDTO,
   StorageJobStatus,
   StorageJobType,
+  StorageOwnerScope,
   StorageOwnerScopeType,
+  StoragePoolKind,
   StorageQuotaPolicyDTO,
+  StorageStatusSnapshotDTO,
 } from '../types/storage';
 import {
   formatQualifiedNodeId,
@@ -28,13 +34,24 @@ import {
   normalizeEtag,
   StorageRouterError,
 } from './driverContract';
-import type { StorageDriverRouter } from './driverRouter';
+import type { ResolvedDriverTarget, StorageDriverRouter } from './driverRouter';
+import {
+  deriveScopeAndPluginFromKey,
+  getObjectLocation,
+  inferPoolKindForNode,
+  listObjectLocations,
+  upsertObjectLocation,
+} from './objectLocations';
 import {
   DEFAULT_QUOTA_BYTES,
   DEFAULT_SOFT_LIMIT_PERCENT,
   DEFAULT_USER_QUOTA_BYTES,
   formatOwnerScope,
+  objectPrefixForScope,
   StorageValidationError,
+  validateEntityUri,
+  validateObjectKeyForScope,
+  validateObjectPrefixForScope,
   type ValidatedQuotaPolicyParams,
   type ValidatedScopeQuotaParams,
 } from './validation';
@@ -71,7 +88,8 @@ interface JobRunRow {
   id: string | number;
   job_type: StorageJobType;
   owner_scope?: string | null;
-  club_id: string | null;
+  space_id?: string | null;
+  club_id?: string | null;
   source_qualified_node_id: string | null;
   target_qualified_node_id: string | null;
   status: StorageJobStatus;
@@ -111,12 +129,133 @@ function defaultQuotaFallbackForScope(scopeType: StorageOwnerScopeType): number 
   return scopeType === 'user' ? DEFAULT_USER_QUOTA_BYTES : DEFAULT_QUOTA_BYTES;
 }
 
-function objectPrefixForScope(scopeType: StorageOwnerScopeType, targetId: string): string {
-  return scopeType === 'user' ? `users/${targetId}/` : `clubs/${targetId}/`;
+function scopeDisplayLabel(scopeType: StorageOwnerScopeType, targetId: string): string {
+  return scopeType === 'user' ? `Benutzer '${targetId}'` : `Space '${targetId}'`;
 }
 
-function scopeDisplayLabel(scopeType: StorageOwnerScopeType, targetId: string): string {
-  return scopeType === 'user' ? `Benutzer '${targetId}'` : `Verein '${targetId}'`;
+function isNodeByoForOwner(
+  descriptor: StorageDriverNodeDescriptor | undefined,
+  ownerScope: StorageOwnerScope
+): boolean {
+  return Boolean(descriptor?.ownerScope && descriptor.ownerScope === ownerScope);
+}
+
+function assertNodeAllowedForScope(
+  descriptor: StorageDriverNodeDescriptor | undefined,
+  qualifiedNodeId: string,
+  ownerScope: StorageOwnerScope
+): StorageDriverNodeDescriptor {
+  if (!descriptor) {
+    throw new StorageValidationError(
+      `Ziel-Node '${qualifiedNodeId}' existiert nicht bei den registrierten Drivern.`,
+      'TARGET_NODE_NOT_FOUND',
+      404
+    );
+  }
+  if (descriptor.status !== 'ACTIVE') {
+    throw new StorageValidationError(
+      `Ziel-Node '${descriptor.qualifiedNodeId}' hat Status '${descriptor.status}' und akzeptiert keine Schreib-/Migrationsvorgänge (erforderlich: ACTIVE).`,
+      'TARGET_NODE_NOT_ACTIVE',
+      409
+    );
+  }
+  if (
+    descriptor.ownerScope &&
+    descriptor.ownerScope !== 'system' &&
+    descriptor.ownerScope !== ownerScope
+  ) {
+    throw new StorageValidationError(
+      `Node '${descriptor.qualifiedNodeId}' gehört zu einem fremden Scope (${descriptor.ownerScope}) und darf nicht für '${ownerScope}' verwendet werden.`,
+      'STORAGE_NODE_SCOPE_MISMATCH',
+      403
+    );
+  }
+  return descriptor;
+}
+
+async function copyAndVerifySingleObject(params: {
+  sourceTarget: ResolvedDriverTarget;
+  targetTarget: ResolvedDriverTarget;
+  sourceKey: string;
+  targetKey: string;
+  fallbackContentType?: string;
+  fallbackEtag?: string;
+}): Promise<{ sizeBytes: number; etag: string | null }> {
+  const { sourceTarget, targetTarget, sourceKey, targetKey, fallbackContentType, fallbackEtag } =
+    params;
+
+  const readRes = await sourceTarget.driver.readObjectStream({
+    nodeId: sourceTarget.nodeId,
+    key: sourceKey,
+  });
+
+  const expectedSize = readRes.body.byteLength;
+  if (readRes.size !== expectedSize) {
+    throw new StorageRouterError(
+      `Quellobjekt '${sourceKey}' meldete widersprüchliche Größe (${readRes.size} vs. ${expectedSize} Bytes).`,
+      'DRIVER_OPERATION_FAILED',
+      502
+    );
+  }
+
+  const writeRes = await targetTarget.driver.writeObjectStream({
+    nodeId: targetTarget.nodeId,
+    key: targetKey,
+    body: readRes.body,
+    contentType: readRes.contentType ?? fallbackContentType,
+  });
+
+  const statRes = await targetTarget.driver.statObject({
+    nodeId: targetTarget.nodeId,
+    key: targetKey,
+  });
+
+  if (!statRes) {
+    throw new StorageRouterError(
+      `Verifikation fehlgeschlagen: Objekt '${targetKey}' auf Ziel-Node '${targetTarget.qualifiedNodeId}' nicht auffindbar.`,
+      'DRIVER_OPERATION_FAILED',
+      502
+    );
+  }
+
+  if (statRes.size !== expectedSize) {
+    throw new StorageRouterError(
+      `Verifikation fehlgeschlagen für '${targetKey}': erwartete Größe ${expectedSize} Bytes, gefunden ${statRes.size} Bytes.`,
+      'DRIVER_OPERATION_FAILED',
+      502
+    );
+  }
+
+  const writeEtag = normalizeEtag(writeRes.etag);
+  const statEtag = normalizeEtag(statRes.etag);
+  if (writeEtag && statEtag && writeEtag !== statEtag) {
+    throw new StorageRouterError(
+      `ETag-Verifikation fehlgeschlagen für '${targetKey}': Write-ETag '${writeEtag}' != Stat-ETag '${statEtag}'.`,
+      'DRIVER_OPERATION_FAILED',
+      502
+    );
+  }
+
+  const sourceEtag = normalizeEtag(readRes.etag ?? fallbackEtag);
+  if (
+    sourceTarget.driverId === targetTarget.driverId &&
+    sourceEtag &&
+    statEtag &&
+    isComparableSinglePartEtag(sourceEtag) &&
+    isComparableSinglePartEtag(statEtag) &&
+    sourceEtag !== statEtag
+  ) {
+    throw new StorageRouterError(
+      `ETag-Abweichung zwischen Quell- und Zielobjekt '${targetKey}' (${sourceEtag} != ${statEtag}).`,
+      'DRIVER_OPERATION_FAILED',
+      502
+    );
+  }
+
+  return {
+    sizeBytes: expectedSize,
+    etag: statEtag ?? writeEtag ?? null,
+  };
 }
 
 export async function recordJobRun(
@@ -124,7 +263,7 @@ export async function recordJobRun(
   params: {
     jobType: StorageJobType;
     ownerScope?: string | null;
-    clubId?: string | null;
+    spaceId?: string | null;
     sourceQualifiedNodeId?: string | null;
     targetQualifiedNodeId?: string | null;
     status: StorageJobStatus;
@@ -134,13 +273,13 @@ export async function recordJobRun(
   }
 ): Promise<void> {
   const derivedOwnerScope =
-    params.ownerScope ?? (params.clubId ? formatOwnerScope('club', params.clubId) : null);
+    params.ownerScope ?? (params.spaceId ? formatOwnerScope('space', params.spaceId) : null);
 
   await db.query(
     `INSERT INTO storage_job_runs (
        job_type,
        owner_scope,
-       club_id,
+       space_id,
        source_qualified_node_id,
        target_qualified_node_id,
        status,
@@ -152,7 +291,7 @@ export async function recordJobRun(
     [
       params.jobType,
       derivedOwnerScope,
-      params.clubId ?? null,
+      params.spaceId ?? null,
       params.sourceQualifiedNodeId ?? null,
       params.targetQualifiedNodeId ?? null,
       params.status,
@@ -169,7 +308,7 @@ export async function listRecentJobRuns(
 ): Promise<StorageJobRunDTO[]> {
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   const res = await db.query<JobRunRow>(
-    `SELECT id, job_type, owner_scope, club_id, source_qualified_node_id, target_qualified_node_id,
+    `SELECT id, job_type, owner_scope, space_id, club_id, source_qualified_node_id, target_qualified_node_id,
             status, objects_processed, bytes_processed, summary, created_at
      FROM storage_job_runs
      ORDER BY created_at DESC, id DESC
@@ -177,19 +316,22 @@ export async function listRecentJobRuns(
     [safeLimit]
   );
 
-  return res.rows.map((row) => ({
-    id: toSafeNumber(row.id),
-    jobType: row.job_type,
-    ownerScope: row.owner_scope ?? (row.club_id ? formatOwnerScope('club', row.club_id) : null),
-    clubId: row.club_id,
-    sourceQualifiedNodeId: row.source_qualified_node_id,
-    targetQualifiedNodeId: row.target_qualified_node_id,
-    status: row.status,
-    objectsProcessed: toSafeNumber(row.objects_processed),
-    bytesProcessed: toSafeNumber(row.bytes_processed),
-    summary: row.summary ?? '',
-    createdAt: toIsoString(row.created_at),
-  }));
+  return res.rows.map((row) => {
+    const spaceId = row.space_id ?? row.club_id ?? null;
+    return {
+      id: toSafeNumber(row.id),
+      jobType: row.job_type,
+      ownerScope: row.owner_scope ?? (spaceId ? formatOwnerScope('space', spaceId) : null),
+      spaceId,
+      sourceQualifiedNodeId: row.source_qualified_node_id,
+      targetQualifiedNodeId: row.target_qualified_node_id,
+      status: row.status,
+      objectsProcessed: toSafeNumber(row.objects_processed),
+      bytesProcessed: toSafeNumber(row.bytes_processed),
+      summary: row.summary ?? '',
+      createdAt: toIsoString(row.created_at),
+    };
+  });
 }
 
 export async function getExplicitUnlimitedScopes(
@@ -217,9 +359,9 @@ export async function getExplicitUnlimitedScopes(
   return res.rows.map((r) => r.owner_scope);
 }
 
-export async function getExplicitUnlimitedClubIds(db: PluginDbScope): Promise<string[]> {
-  const scopes = await getExplicitUnlimitedScopes(db, 'club');
-  return scopes.map((s) => s.slice('club:'.length));
+export async function getExplicitUnlimitedSpaceIds(db: PluginDbScope): Promise<string[]> {
+  const scopes = await getExplicitUnlimitedScopes(db, 'space');
+  return scopes.map((s) => s.slice('space:'.length));
 }
 
 export async function getExplicitUnlimitedUserUuids(db: PluginDbScope): Promise<string[]> {
@@ -242,8 +384,8 @@ export async function getScopeQuotaPolicy(
     getExplicitUnlimitedScopes(db, scopeType),
   ]);
 
-  const explicitUnlimitedClubIds =
-    scopeType === 'club' ? explicitUnlimitedScopes.map((s) => s.slice('club:'.length)) : [];
+  const explicitUnlimitedSpaceIds =
+    scopeType === 'space' ? explicitUnlimitedScopes.map((s) => s.slice('space:'.length)) : [];
 
   const row = policyRes.rows[0];
   const scopeDefaultFallback = defaultQuotaFallbackForScope(scopeType);
@@ -258,12 +400,11 @@ export async function getScopeQuotaPolicy(
       ),
       defaultQualifiedNodeId: row.default_qualified_node_id ?? null,
       updatedAt: toIsoString(row.updated_at),
-      explicitUnlimitedClubIds,
+      explicitUnlimitedSpaceIds,
       explicitUnlimitedScopes,
     };
   }
 
-  // Fallback auf Core-Standardwerte, falls Policy-Zeile noch nicht vorhanden ist
   let fallbackBytes: number | null = scopeDefaultFallback;
   let fallbackSoft = DEFAULT_SOFT_LIMIT_PERCENT;
   let fallbackNode: string | null = null;
@@ -297,7 +438,7 @@ export async function getScopeQuotaPolicy(
     defaultSoftLimitPercent: fallbackSoft,
     defaultQualifiedNodeId: fallbackNode,
     updatedAt: new Date().toISOString(),
-    explicitUnlimitedClubIds,
+    explicitUnlimitedSpaceIds,
     explicitUnlimitedScopes,
   };
 }
@@ -358,8 +499,8 @@ export async function updateScopeQuotaPolicy(
   }
 
   const explicitUnlimitedScopes = await getExplicitUnlimitedScopes(db, scopeType);
-  const explicitUnlimitedClubIds =
-    scopeType === 'club' ? explicitUnlimitedScopes.map((s) => s.slice('club:'.length)) : [];
+  const explicitUnlimitedSpaceIds =
+    scopeType === 'space' ? explicitUnlimitedScopes.map((s) => s.slice('space:'.length)) : [];
 
   return {
     scopeType,
@@ -367,7 +508,7 @@ export async function updateScopeQuotaPolicy(
     defaultSoftLimitPercent: nextSoftLimit,
     defaultQualifiedNodeId: nextDefaultNodeId,
     updatedAt,
-    explicitUnlimitedClubIds,
+    explicitUnlimitedSpaceIds,
     explicitUnlimitedScopes,
     coreSynced,
   };
@@ -377,7 +518,7 @@ export async function getQuotaPolicy(
   db: PluginDbScope,
   coreAdmin?: PluginCoreAdminScope
 ): Promise<StorageQuotaPolicyDTO> {
-  return getScopeQuotaPolicy(db, 'club', coreAdmin);
+  return getScopeQuotaPolicy(db, 'space', coreAdmin);
 }
 
 export async function updateQuotaPolicy(
@@ -385,7 +526,7 @@ export async function updateQuotaPolicy(
   input: ValidatedQuotaPolicyParams,
   coreAdmin?: PluginCoreAdminScope
 ): Promise<StorageQuotaPolicyDTO> {
-  return updateScopeQuotaPolicy(db, 'club', input, coreAdmin);
+  return updateScopeQuotaPolicy(db, 'space', input, coreAdmin);
 }
 
 export async function getUserQuotaPolicy(
@@ -409,7 +550,7 @@ export async function setScopeQuotaWithOverride(
   targetId: string,
   params: ValidatedScopeQuotaParams,
   coreAdmin: PluginCoreAdminScope
-): Promise<{ speicher: ClubSpeicherStatus | BenutzerSpeicherStatus; explicitUnlimited: boolean }> {
+): Promise<{ speicher: SpaceSpeicherStatus | BenutzerSpeicherStatus; explicitUnlimited: boolean }> {
   if (!coreAdmin.storageQuota) {
     throw new StorageValidationError(
       'Capability `core:storage-quota-manage` ist nicht freigegeben.',
@@ -418,30 +559,21 @@ export async function setScopeQuotaWithOverride(
     );
   }
 
-  let speicher: ClubSpeicherStatus | BenutzerSpeicherStatus | null = null;
-  if (scopeType === 'user') {
-    if (!coreAdmin.storageQuota.setUserQuota) {
-      throw new StorageValidationError(
-        'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.setUserQuota` nicht.',
-        'CORE_FEATURE_UNAVAILABLE',
-        501
-      );
-    }
-    speicher = await coreAdmin.storageQuota.setUserQuota(targetId, {
-      quotaBytes: params.quotaBytes,
-      softLimitPercent: params.softLimitPercent,
-    });
-  } else {
-    speicher = await coreAdmin.storageQuota.setClubQuota(targetId, {
-      quotaBytes: params.quotaBytes,
-      softLimitPercent: params.softLimitPercent,
-    });
-  }
+  const speicher =
+    scopeType === 'user'
+      ? await coreAdmin.storageQuota.setUserQuota(targetId, {
+          quotaBytes: params.quotaBytes,
+          softLimitPercent: params.softLimitPercent,
+        })
+      : await coreAdmin.storageQuota.setSpaceQuota(targetId, {
+          quotaBytes: params.quotaBytes,
+          softLimitPercent: params.softLimitPercent,
+        });
 
   if (!speicher) {
     throw new StorageValidationError(
       `${scopeDisplayLabel(scopeType, targetId)} wurde nicht gefunden.`,
-      scopeType === 'user' ? 'USER_NOT_FOUND' : 'CLUB_NOT_FOUND',
+      scopeType === 'user' ? 'USER_NOT_FOUND' : 'SPACE_NOT_FOUND',
       404
     );
   }
@@ -461,13 +593,13 @@ export async function setScopeQuotaWithOverride(
   return { speicher, explicitUnlimited };
 }
 
-export async function setClubQuotaWithOverride(
+export async function setSpaceQuotaWithOverride(
   db: PluginDbScope,
-  clubId: string,
+  spaceId: string,
   params: ValidatedScopeQuotaParams,
   coreAdmin: PluginCoreAdminScope
-): Promise<{ speicher: ClubSpeicherStatus; explicitUnlimited: boolean }> {
-  return setScopeQuotaWithOverride(db, 'club', clubId, params, coreAdmin);
+): Promise<{ speicher: SpaceSpeicherStatus; explicitUnlimited: boolean }> {
+  return setScopeQuotaWithOverride(db, 'space', spaceId, params, coreAdmin);
 }
 
 export async function setUserQuotaWithOverride(
@@ -479,9 +611,9 @@ export async function setUserQuotaWithOverride(
   return setScopeQuotaWithOverride(db, 'user', userUuid, params, coreAdmin);
 }
 
-export async function applyDefaultQuotaToClubs(
+export async function applyDefaultQuotaToSpaces(
   db: PluginDbScope,
-  requestedClubIds: string[] | undefined,
+  requestedSpaceIds: string[] | undefined,
   coreAdmin: PluginCoreAdminScope
 ): Promise<ApplyDefaultQuotaResult> {
   if (!coreAdmin.storageQuota) {
@@ -494,47 +626,48 @@ export async function applyDefaultQuotaToClubs(
 
   const policy = await getQuotaPolicy(db, coreAdmin);
   const effectiveDefaultBytes = policy.defaultQuotaBytes ?? DEFAULT_QUOTA_BYTES;
-  const explicitUnlimitedSet = new Set(policy.explicitUnlimitedClubIds);
+  const explicitUnlimitedSet = new Set(policy.explicitUnlimitedSpaceIds);
 
   let targetIds: string[];
-  if (Array.isArray(requestedClubIds) && requestedClubIds.length > 0) {
-    targetIds = Array.from(new Set(requestedClubIds.map((id) => id.trim()).filter(Boolean)));
-  } else if (coreAdmin.org?.listClubs) {
-    const clubs = await coreAdmin.org.listClubs();
-    targetIds = clubs.map((c) => c.id);
+  if (Array.isArray(requestedSpaceIds) && requestedSpaceIds.length > 0) {
+    targetIds = Array.from(new Set(requestedSpaceIds.map((id) => id.trim()).filter(Boolean)));
+  } else if (coreAdmin.org?.listSpaces) {
+    const spaces = await coreAdmin.org.listSpaces({ includeArchived: true });
+    // Nur Spaces mit eigenem Pool (keine Unter-Spaces mit inherit_parent) automatisch begrenzen
+    targetIds = spaces.filter((s) => s.storageMode === 'own').map((s) => s.id);
   } else {
     targetIds = [];
   }
 
-  const appliedClubIds: string[] = [];
+  const appliedSpaceIds: string[] = [];
   const skippedAlreadyConfigured: string[] = [];
   const skippedExplicitUnlimited: string[] = [];
 
-  for (const clubId of targetIds) {
-    if (explicitUnlimitedSet.has(clubId)) {
-      skippedExplicitUnlimited.push(clubId);
+  for (const spaceId of targetIds) {
+    if (explicitUnlimitedSet.has(spaceId)) {
+      skippedExplicitUnlimited.push(spaceId);
       continue;
     }
 
-    const currentStorage = await coreAdmin.storageQuota.getClubStorage(clubId);
+    const currentStorage = await coreAdmin.storageQuota.getSpaceStorage(spaceId);
     if (!currentStorage) {
       continue;
     }
 
     if (currentStorage.quotaBytes !== null) {
-      skippedAlreadyConfigured.push(clubId);
+      skippedAlreadyConfigured.push(spaceId);
       continue;
     }
 
-    await coreAdmin.storageQuota.setClubQuota(clubId, {
+    await coreAdmin.storageQuota.setSpaceQuota(spaceId, {
       quotaBytes: effectiveDefaultBytes,
       softLimitPercent: policy.defaultSoftLimitPercent,
     });
-    appliedClubIds.push(clubId);
+    appliedSpaceIds.push(spaceId);
   }
 
   return {
-    appliedClubIds,
+    appliedSpaceIds,
     skippedAlreadyConfigured,
     skippedExplicitUnlimited,
     defaultQuotaBytes: effectiveDefaultBytes,
@@ -543,8 +676,11 @@ export async function applyDefaultQuotaToClubs(
 }
 
 /**
- * Exakter, paginierter Verbrauchsabgleich über `driver.listObjects` für
- * `clubs/<clubId>/` bzw. `users/<userUuid>/`.
+ * Exakter, paginierter Multi-Pool-Verbrauchsabgleich über `driver.listObjects`
+ * für kanonische Präfixe `spaces/<spaceId>/` bzw. `users/<userUuid>/`.
+ *
+ * Aktualisiert zugleich `storage_object_locations` und trennt System-Pool-Verbrauch
+ * (wird an Core gemeldet) von eigenem BYO-Verbrauch (`byoUsedBytes`).
  */
 export async function reconcileScopeStorageUsage(params: {
   scopeType: StorageOwnerScopeType;
@@ -564,84 +700,142 @@ export async function reconcileScopeStorageUsage(params: {
     );
   }
 
-  if (scopeType === 'user' && !coreAdmin.storageQuota.reconcileUserUsage) {
-    throw new StorageValidationError(
-      'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.reconcileUserUsage` nicht.',
-      'CORE_FEATURE_UNAVAILABLE',
-      501
-    );
-  }
-
   const ownerScope = formatOwnerScope(scopeType, targetId);
   const existingStorage =
     scopeType === 'user'
-      ? await coreAdmin.storageQuota.getUserStorage?.(targetId)
-      : await coreAdmin.storageQuota.getClubStorage(targetId);
+      ? await coreAdmin.storageQuota.getUserStorage(targetId)
+      : await coreAdmin.storageQuota.getSpaceStorage(targetId);
 
   const coreNodeId =
     scopeType === 'user'
-      ? await coreAdmin.storageNodes?.getUserNode?.(targetId)
-      : await coreAdmin.storageNodes?.getClubNode(targetId);
+      ? await coreAdmin.storageNodes?.getUserNode(targetId)
+      : await coreAdmin.storageNodes?.getSpaceNode(targetId);
 
   const rawNodeId = nodeIdOverride ?? existingStorage?.nodeId ?? coreNodeId ?? 'default';
 
-  let resolvedQualifiedNodeId: string | null = null;
-  let objectsCounted = 0;
-  let exactUsedBytes = 0;
+  let primaryQualifiedNodeId: string | null = null;
+  let systemObjectsCounted = 0;
+  let systemUsedBytes = 0;
+  let byoObjectsCounted = 0;
+  let byoUsedBytes = 0;
 
   try {
-    const target = await router.resolveDriverAndNode(rawNodeId);
-    resolvedQualifiedNodeId = target.qualifiedNodeId;
+    const allNodes = await router.listAllNodes();
+    const descriptorByQualified = new Map(allNodes.map((n) => [n.qualifiedNodeId, n]));
+    const primaryTarget = await router.resolveDriverAndNode(rawNodeId);
+    primaryQualifiedNodeId = primaryTarget.qualifiedNodeId;
     const prefix = objectPrefixForScope(scopeType, targetId);
 
-    let cursor: string | undefined = undefined;
-    let guard = 0;
-    while (guard < 10_000) {
-      guard += 1;
-      const page = await target.driver.listObjects({
-        nodeId: target.nodeId,
-        prefix,
-        cursor,
-        limit: 1000,
+    // Alle relevanten Nodes scannen: aktiver Node + eigene BYO-Nodes + Nodes mit bekannten Objekten
+    const candidateNodeIds = new Set<string>([primaryTarget.qualifiedNodeId]);
+    if (!nodeIdOverride) {
+      for (const n of allNodes) {
+        if (n.ownerScope === ownerScope) {
+          candidateNodeIds.add(n.qualifiedNodeId);
+        }
+      }
+      const existingTracked = await listObjectLocations(db, { ownerScope, limit: 1000 });
+      for (const loc of existingTracked) {
+        candidateNodeIds.add(loc.qualifiedNodeId);
+      }
+    }
+
+    const seenKeys = new Set<string>();
+    for (const candidateId of candidateNodeIds) {
+      let target: ResolvedDriverTarget;
+      try {
+        target = await router.resolveDriverAndNode(candidateId);
+      } catch {
+        continue;
+      }
+
+      const descriptor = descriptorByQualified.get(target.qualifiedNodeId);
+      const isByo = isNodeByoForOwner(descriptor, ownerScope);
+      const poolKind: StoragePoolKind = inferPoolKindForNode(descriptor, ownerScope, {
+        inheritedFromParent: Boolean(existingStorage?.geerbterPoolSpaceId),
       });
 
-      for (const obj of page.objects) {
-        objectsCounted += 1;
-        exactUsedBytes += Math.max(0, Math.trunc(obj.size));
-      }
+      let cursor: string | undefined = undefined;
+      let guard = 0;
+      while (guard < 10_000) {
+        guard += 1;
+        const page = await target.driver.listObjects({
+          nodeId: target.nodeId,
+          prefix,
+          cursor,
+          limit: 1000,
+        });
 
-      if (!page.isTruncated || !page.nextCursor || page.nextCursor === cursor) {
-        break;
+        for (const obj of page.objects) {
+          const size = Math.max(0, Math.trunc(obj.size));
+          if (seenKeys.has(obj.key)) continue;
+          seenKeys.add(obj.key);
+
+          if (isByo) {
+            byoObjectsCounted += 1;
+            byoUsedBytes += size;
+          } else {
+            systemObjectsCounted += 1;
+            systemUsedBytes += size;
+          }
+
+          await upsertObjectLocation(db, {
+            objectKey: obj.key,
+            ownerScope,
+            qualifiedNodeId: target.qualifiedNodeId,
+            driverId: target.driverId,
+            nodeId: target.nodeId,
+            poolKind,
+            sizeBytes: size,
+            etag: normalizeEtag(obj.etag),
+          });
+        }
+
+        if (!page.isTruncated || !page.nextCursor || page.nextCursor === cursor) {
+          break;
+        }
+        cursor = page.nextCursor;
       }
-      cursor = page.nextCursor;
+    }
+
+    // Verwaiste Standort-Einträge bereinigen, die auf keinem gescannten Node mehr existieren
+    const trackedAfter = await listObjectLocations(db, { ownerScope, limit: 1000 });
+    for (const row of trackedAfter) {
+      if (candidateNodeIds.has(row.qualifiedNodeId) && !seenKeys.has(row.objectKey)) {
+        await db.query('DELETE FROM storage_object_locations WHERE object_key = $1', [
+          row.objectKey,
+        ]);
+      }
     }
 
     const updated =
       scopeType === 'user'
-        ? (await coreAdmin.storageQuota.reconcileUserUsage!(targetId, exactUsedBytes)) ?? null
-        : await coreAdmin.storageQuota.reconcileClubUsage(targetId, exactUsedBytes);
+        ? (await coreAdmin.storageQuota.reconcileUserUsage(targetId, systemUsedBytes)) ?? null
+        : (await coreAdmin.storageQuota.reconcileSpaceUsage(targetId, systemUsedBytes)) ?? null;
 
     await recordJobRun(db, {
       jobType: 'RECONCILE',
       ownerScope,
-      clubId: scopeType === 'club' ? targetId : null,
-      sourceQualifiedNodeId: target.qualifiedNodeId,
+      spaceId: scopeType === 'space' ? targetId : null,
+      sourceQualifiedNodeId: primaryTarget.qualifiedNodeId,
       status: 'SUCCEEDED',
-      objectsProcessed: objectsCounted,
-      bytesProcessed: exactUsedBytes,
-      summary: `Verbrauchsabgleich (${ownerScope}) abgeschlossen: ${objectsCounted} Objekte (${exactUsedBytes} Bytes) auf ${target.qualifiedNodeId}.`,
+      objectsProcessed: systemObjectsCounted + byoObjectsCounted,
+      bytesProcessed: systemUsedBytes + byoUsedBytes,
+      summary: `Verbrauchsabgleich (${ownerScope}) abgeschlossen: ${systemObjectsCounted} System-Objekte (${systemUsedBytes} Bytes), ${byoObjectsCounted} BYO-Objekte (${byoUsedBytes} Bytes).`,
     });
 
     return {
       scopeType,
       targetId,
       ownerScope,
-      ...(scopeType === 'club' ? { clubId: targetId } : { userUuid: targetId }),
-      qualifiedNodeId: target.qualifiedNodeId,
-      driverId: target.driverId,
-      nodeId: target.nodeId,
-      objectsCounted,
-      exactUsedBytes,
+      ...(scopeType === 'space' ? { spaceId: targetId } : { userUuid: targetId }),
+      qualifiedNodeId: primaryTarget.qualifiedNodeId,
+      driverId: primaryTarget.driverId,
+      nodeId: primaryTarget.nodeId,
+      objectsCounted: systemObjectsCounted,
+      exactUsedBytes: systemUsedBytes,
+      byoObjectsCounted,
+      byoUsedBytes,
       previousUsedBytes: existingStorage?.usedBytes ?? null,
       storage: updated,
     };
@@ -650,33 +844,33 @@ export async function reconcileScopeStorageUsage(params: {
     await recordJobRun(db, {
       jobType: 'RECONCILE',
       ownerScope,
-      clubId: scopeType === 'club' ? targetId : null,
-      sourceQualifiedNodeId: resolvedQualifiedNodeId ?? rawNodeId,
+      spaceId: scopeType === 'space' ? targetId : null,
+      sourceQualifiedNodeId: primaryQualifiedNodeId ?? rawNodeId,
       status: 'FAILED',
-      objectsProcessed: objectsCounted,
-      bytesProcessed: exactUsedBytes,
+      objectsProcessed: systemObjectsCounted + byoObjectsCounted,
+      bytesProcessed: systemUsedBytes + byoUsedBytes,
       summary: `Verbrauchsabgleich (${ownerScope}) fehlgeschlagen: ${message}`,
     });
     throw err;
   }
 }
 
-export async function reconcileClubStorageUsage(params: {
-  clubId: string;
+export async function reconcileSpaceStorageUsage(params: {
+  spaceId: string;
   nodeIdOverride?: string;
   db: PluginDbScope;
   router: StorageDriverRouter;
   coreAdmin: PluginCoreAdminScope;
-}): Promise<ReconcileClubUsageResult> {
+}): Promise<ReconcileSpaceUsageResult> {
   const result = await reconcileScopeStorageUsage({
-    scopeType: 'club',
-    targetId: params.clubId,
+    scopeType: 'space',
+    targetId: params.spaceId,
     nodeIdOverride: params.nodeIdOverride,
     db: params.db,
     router: params.router,
     coreAdmin: params.coreAdmin,
   });
-  return { ...result, clubId: params.clubId };
+  return { ...result, spaceId: params.spaceId };
 }
 
 export async function reconcileUserStorageUsage(params: {
@@ -698,111 +892,7 @@ export async function reconcileUserStorageUsage(params: {
 }
 
 /**
- * Exakter, paginierter Verbrauchsabgleich für optionale Team-Unterkontingente
- * über den Präfix `clubs/<clubId>/teams/<teamId>/` auf dem Vereins-Node.
- */
-export async function reconcileTeamStorageUsage(params: {
-  clubId: string;
-  teamId: string;
-  nodeIdOverride?: string;
-  db: PluginDbScope;
-  router: StorageDriverRouter;
-  coreAdmin: PluginCoreAdminScope;
-}): Promise<ReconcileTeamUsageResult> {
-  const { clubId, teamId, nodeIdOverride, db, router, coreAdmin } = params;
-
-  if (!coreAdmin.storageQuota?.reconcileTeamUsage) {
-    throw new StorageValidationError(
-      'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.reconcileTeamUsage` nicht.',
-      'CORE_FEATURE_UNAVAILABLE',
-      501
-    );
-  }
-
-  const ownerScope = `team:${teamId}` as const;
-  const [existingTeamStorage, clubStorage, clubNodeId] = await Promise.all([
-    coreAdmin.storageQuota.getTeamStorage?.(teamId) ?? Promise.resolve(null),
-    coreAdmin.storageQuota.getClubStorage(clubId),
-    coreAdmin.storageNodes?.getClubNode(clubId) ?? Promise.resolve(null),
-  ]);
-
-  const rawNodeId = nodeIdOverride ?? clubStorage?.nodeId ?? clubNodeId ?? 'default';
-  let resolvedQualifiedNodeId: string | null = null;
-  let objectsCounted = 0;
-  let exactUsedBytes = 0;
-
-  try {
-    const target = await router.resolveDriverAndNode(rawNodeId);
-    resolvedQualifiedNodeId = target.qualifiedNodeId;
-    const prefix = `clubs/${clubId}/teams/${teamId}/`;
-
-    let cursor: string | undefined = undefined;
-    let guard = 0;
-    while (guard < 10_000) {
-      guard += 1;
-      const page = await target.driver.listObjects({
-        nodeId: target.nodeId,
-        prefix,
-        cursor,
-        limit: 1000,
-      });
-
-      for (const obj of page.objects) {
-        objectsCounted += 1;
-        exactUsedBytes += Math.max(0, Math.trunc(obj.size));
-      }
-
-      if (!page.isTruncated || !page.nextCursor || page.nextCursor === cursor) {
-        break;
-      }
-      cursor = page.nextCursor;
-    }
-
-    const updated = (await coreAdmin.storageQuota.reconcileTeamUsage(teamId, exactUsedBytes)) ?? null;
-
-    await recordJobRun(db, {
-      jobType: 'RECONCILE',
-      ownerScope,
-      clubId,
-      sourceQualifiedNodeId: target.qualifiedNodeId,
-      status: 'SUCCEEDED',
-      objectsProcessed: objectsCounted,
-      bytesProcessed: exactUsedBytes,
-      summary: `Team-Verbrauchsabgleich (${ownerScope}) abgeschlossen: ${objectsCounted} Objekte (${exactUsedBytes} Bytes) auf ${target.qualifiedNodeId}.`,
-    });
-
-    return {
-      teamId,
-      clubId,
-      ownerScope,
-      qualifiedNodeId: target.qualifiedNodeId,
-      driverId: target.driverId,
-      nodeId: target.nodeId,
-      objectsCounted,
-      exactUsedBytes,
-      previousUsedBytes: existingTeamStorage?.usedBytes ?? null,
-      storage: updated,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Team-Verbrauchsabgleich fehlgeschlagen.';
-    await recordJobRun(db, {
-      jobType: 'RECONCILE',
-      ownerScope,
-      clubId,
-      sourceQualifiedNodeId: resolvedQualifiedNodeId ?? rawNodeId,
-      status: 'FAILED',
-      objectsProcessed: objectsCounted,
-      bytesProcessed: exactUsedBytes,
-      summary: `Team-Verbrauchsabgleich (${ownerScope}) fehlgeschlagen: ${message}`,
-    });
-    throw err;
-  }
-}
-
-/**
- * Verifizierte Scope-Migration zwischen beliebigen Nodes (Club oder Benutzer),
- * sowohl innerhalb desselben Drivers als auch über unterschiedliche Driver (Cross-Driver).
- * Unterstützt sowohl Sysadmin-Migrationen als auch mandantenisolierte Self-Service-Migrationen.
+ * Verifizierte Gesamt-Scope-Migration zwischen beliebigen Nodes (`spaces/<id>/` bzw. `users/<uuid>/`).
  */
 export async function migrateScopeBetweenNodes(params: {
   scopeType: StorageOwnerScopeType;
@@ -830,69 +920,52 @@ export async function migrateScopeBetweenNodes(params: {
   const cleanupDelayMinutes = params.cleanupDelayMinutes ?? 60;
   const ownerScope = formatOwnerScope(scopeType, targetId);
 
-  if (!selfServiceStorage) {
-    if (!coreAdmin?.storageNodes) {
-      throw new StorageValidationError(
-        'Capability `core:storage-nodes-manage` ist nicht freigegeben.',
-        'CAPABILITY_REQUIRED',
-        403
-      );
-    }
-
-    if (scopeType === 'user' && !coreAdmin.storageNodes.assignUserNode) {
-      throw new StorageValidationError(
-        'Die laufende SidelineOS-Core-Version unterstützt `storageNodes.assignUserNode` nicht.',
-        'CORE_FEATURE_UNAVAILABLE',
-        501
-      );
-    }
+  if (!selfServiceStorage && !coreAdmin?.storageNodes) {
+    throw new StorageValidationError(
+      'Capability `core:storage-nodes-manage` ist nicht freigegeben.',
+      'CAPABILITY_REQUIRED',
+      403
+    );
   }
 
-  // 1) Ziel-Node prüfen: muss existieren und status === 'ACTIVE' haben
   const allNodes = await router.listAllNodes();
   const targetTarget = await router.resolveDriverAndNode(targetQualifiedNodeId);
-  const targetDescriptor = allNodes.find(
-    (n) =>
-      n.qualifiedNodeId === targetTarget.qualifiedNodeId ||
-      (n.driverId === targetTarget.driverId && n.nodeId === targetTarget.nodeId)
+  const targetDescriptor = assertNodeAllowedForScope(
+    allNodes.find(
+      (n) =>
+        n.qualifiedNodeId === targetTarget.qualifiedNodeId ||
+        (n.driverId === targetTarget.driverId && n.nodeId === targetTarget.nodeId)
+    ),
+    targetTarget.qualifiedNodeId,
+    ownerScope
   );
 
-  if (!targetDescriptor) {
-    throw new StorageValidationError(
-      `Ziel-Node '${targetTarget.qualifiedNodeId}' existiert nicht bei den registrierten Drivern.`,
-      'TARGET_NODE_NOT_FOUND',
-      404
-    );
-  }
-
-  if (targetDescriptor.status !== 'ACTIVE') {
-    throw new StorageValidationError(
-      `Ziel-Node '${targetDescriptor.qualifiedNodeId}' hat Status '${targetDescriptor.status}' und akzeptiert keine Migrationen (erforderlich: ACTIVE).`,
-      'TARGET_NODE_NOT_ACTIVE',
-      409
-    );
-  }
-
-  // 2) Quell-Node ermitteln
+  // Quell-Node ermitteln
   let rawSourceNodeId = 'default';
+  let currentStorageSnapshot: StorageStatusSnapshotDTO | null = null;
   if (selfServiceStorage) {
-    const ownStatus = await selfServiceStorage.getOwnStorageStatus();
-    rawSourceNodeId = ownStatus?.nodeId ?? 'default';
+    currentStorageSnapshot = await selfServiceStorage.getOwnStorageStatus();
+    rawSourceNodeId = currentStorageSnapshot?.nodeId ?? 'default';
   } else if (coreAdmin?.storageNodes) {
     const coreNodeId =
       scopeType === 'user'
-        ? await coreAdmin.storageNodes.getUserNode?.(targetId)
-        : await coreAdmin.storageNodes.getClubNode(targetId);
+        ? await coreAdmin.storageNodes.getUserNode(targetId)
+        : await coreAdmin.storageNodes.getSpaceNode(targetId);
 
-    const coreStorageNodeId =
+    currentStorageSnapshot =
       scopeType === 'user'
-        ? (await coreAdmin.storageQuota?.getUserStorage?.(targetId))?.nodeId
-        : (await coreAdmin.storageQuota?.getClubStorage(targetId))?.nodeId;
+        ? (await coreAdmin.storageQuota?.getUserStorage(targetId)) ?? null
+        : (await coreAdmin.storageQuota?.getSpaceStorage(targetId)) ?? null;
 
-    rawSourceNodeId = coreNodeId ?? coreStorageNodeId ?? 'default';
+    rawSourceNodeId = coreNodeId ?? currentStorageSnapshot?.nodeId ?? 'default';
   }
 
   const sourceTarget = await router.resolveDriverAndNode(rawSourceNodeId);
+  const sourceDescriptor = allNodes.find(
+    (n) =>
+      n.qualifiedNodeId === sourceTarget.qualifiedNodeId ||
+      (n.driverId === sourceTarget.driverId && n.nodeId === sourceTarget.nodeId)
+  );
 
   if (sourceTarget.qualifiedNodeId === targetTarget.qualifiedNodeId) {
     throw new StorageValidationError(
@@ -901,6 +974,10 @@ export async function migrateScopeBetweenNodes(params: {
       400
     );
   }
+
+  const sourceIsByo = isNodeByoForOwner(sourceDescriptor, ownerScope);
+  const targetIsByo = isNodeByoForOwner(targetDescriptor, ownerScope);
+  const targetPoolKind = inferPoolKindForNode(targetDescriptor, ownerScope);
 
   let objectsMigrated = 0;
   let bytesMigrated = 0;
@@ -936,100 +1013,72 @@ export async function migrateScopeBetweenNodes(params: {
       cursor = page.nextCursor;
     }
 
-    // 3) Stream-Kopie & Verifikation jedes Objekts
+    const totalPlannedBytes = sourceKeys.reduce((sum, item) => sum + Math.max(0, item.size), 0);
+    const systemQuotaDeltaBytes =
+      sourceIsByo && !targetIsByo
+        ? totalPlannedBytes
+        : !sourceIsByo && targetIsByo
+          ? -totalPlannedBytes
+          : 0;
+
+    if (
+      systemQuotaDeltaBytes > 0 &&
+      currentStorageSnapshot &&
+      currentStorageSnapshot.quotaBytes !== null
+    ) {
+      const currentUsed = Math.max(0, currentStorageSnapshot.usedBytes);
+      if (currentUsed + systemQuotaDeltaBytes > currentStorageSnapshot.quotaBytes) {
+        throw new StorageValidationError(
+          `System-Quota reicht nicht aus, um ${totalPlannedBytes} Bytes von BYO auf den System-Node zu migrieren (Limit: ${currentStorageSnapshot.quotaBytes} Bytes).`,
+          'STORAGE_QUOTA_EXCEEDED',
+          413
+        );
+      }
+    }
+
     for (const item of sourceKeys) {
-      const readRes = await sourceTarget.driver.readObjectStream({
-        nodeId: sourceTarget.nodeId,
-        key: item.key,
+      const verified = await copyAndVerifySingleObject({
+        sourceTarget,
+        targetTarget,
+        sourceKey: item.key,
+        targetKey: item.key,
+        fallbackContentType: item.contentType,
+        fallbackEtag: item.etag,
       });
 
-      const expectedSize = readRes.body.byteLength;
-      if (readRes.size !== expectedSize) {
-        throw new StorageRouterError(
-          `Quellobjekt '${item.key}' meldete widersprüchliche Größe (${readRes.size} vs. ${expectedSize} Bytes).`,
-          'DRIVER_OPERATION_FAILED',
-          502
-        );
-      }
-
-      const writeRes = await targetTarget.driver.writeObjectStream({
+      await upsertObjectLocation(db, {
+        objectKey: item.key,
+        ownerScope,
+        qualifiedNodeId: targetTarget.qualifiedNodeId,
+        driverId: targetTarget.driverId,
         nodeId: targetTarget.nodeId,
-        key: item.key,
-        body: readRes.body,
-        contentType: readRes.contentType ?? item.contentType,
+        poolKind: targetPoolKind,
+        sizeBytes: verified.sizeBytes,
+        etag: verified.etag,
       });
-
-      const statRes = await targetTarget.driver.statObject({
-        nodeId: targetTarget.nodeId,
-        key: item.key,
-      });
-
-      if (!statRes) {
-        throw new StorageRouterError(
-          `Verifikation fehlgeschlagen: Objekt '${item.key}' auf Ziel-Node '${targetTarget.qualifiedNodeId}' nicht auffindbar.`,
-          'DRIVER_OPERATION_FAILED',
-          502
-        );
-      }
-
-      if (statRes.size !== expectedSize) {
-        throw new StorageRouterError(
-          `Verifikation fehlgeschlagen für '${item.key}': erwartete Größe ${expectedSize} Bytes, gefunden ${statRes.size} Bytes.`,
-          'DRIVER_OPERATION_FAILED',
-          502
-        );
-      }
-
-      const writeEtag = normalizeEtag(writeRes.etag);
-      const statEtag = normalizeEtag(statRes.etag);
-      if (writeEtag && statEtag && writeEtag !== statEtag) {
-        throw new StorageRouterError(
-          `ETag-Verifikation fehlgeschlagen für '${item.key}': Write-ETag '${writeEtag}' != Stat-ETag '${statEtag}'.`,
-          'DRIVER_OPERATION_FAILED',
-          502
-        );
-      }
-
-      const sourceEtag = normalizeEtag(readRes.etag ?? item.etag);
-      if (
-        sourceTarget.driverId === targetTarget.driverId &&
-        sourceEtag &&
-        statEtag &&
-        isComparableSinglePartEtag(sourceEtag) &&
-        isComparableSinglePartEtag(statEtag) &&
-        sourceEtag !== statEtag
-      ) {
-        throw new StorageRouterError(
-          `ETag-Abweichung zwischen Quell- und Zielobjekt '${item.key}' (${sourceEtag} != ${statEtag}).`,
-          'DRIVER_OPERATION_FAILED',
-          502
-        );
-      }
 
       objectsMigrated += 1;
-      bytesMigrated += expectedSize;
+      bytesMigrated += verified.sizeBytes;
       migratedSourceKeys.push(item.key);
     }
 
-    // 4) Nach 100 % verifizierter Übertragung atomar im Core umschalten
     let updatedStorage = selfServiceStorage
       ? await selfServiceStorage.assignOwnNode(targetNodeIdToAssign ?? targetTarget.qualifiedNodeId)
       : scopeType === 'user'
-        ? await coreAdmin!.storageNodes!.assignUserNode!(targetId, targetTarget.qualifiedNodeId)
-        : await coreAdmin!.storageNodes!.assignClubNode(targetId, targetTarget.qualifiedNodeId);
+        ? await coreAdmin!.storageNodes!.assignUserNode(targetId, targetTarget.qualifiedNodeId)
+        : await coreAdmin!.storageNodes!.assignSpaceNode(targetId, targetTarget.qualifiedNodeId);
 
-    // 5) Verbrauch synchronisieren (im Self-Service-Modus ohne Sysadmin-Rechte überspringen)
     if (!skipCoreReconcile && coreAdmin?.storageQuota) {
+      const nextSystemBytes = targetIsByo ? 0 : bytesMigrated;
       const reconciled =
         scopeType === 'user'
-          ? await coreAdmin.storageQuota.reconcileUserUsage?.(targetId, bytesMigrated)
-          : await coreAdmin.storageQuota.reconcileClubUsage(targetId, bytesMigrated);
+          ? await coreAdmin.storageQuota.reconcileUserUsage(targetId, nextSystemBytes)
+          : await coreAdmin.storageQuota.reconcileSpaceUsage(targetId, nextSystemBytes);
       if (reconciled) {
         updatedStorage = reconciled;
       }
     }
 
-    // 6) Quellobjekte verzögert in die zentrale Cleanup-Queue einplanen
     const nextRetryAt = new Date(Date.now() + cleanupDelayMinutes * 60 * 1000).toISOString();
     for (const key of migratedSourceKeys) {
       await db.query(
@@ -1044,7 +1093,7 @@ export async function migrateScopeBetweenNodes(params: {
     await recordJobRun(db, {
       jobType: 'MIGRATE',
       ownerScope,
-      clubId: scopeType === 'club' ? targetId : null,
+      spaceId: scopeType === 'space' ? targetId : null,
       sourceQualifiedNodeId: sourceTarget.qualifiedNodeId,
       targetQualifiedNodeId: targetTarget.qualifiedNodeId,
       status: 'SUCCEEDED',
@@ -1057,7 +1106,7 @@ export async function migrateScopeBetweenNodes(params: {
       scopeType,
       targetId,
       ownerScope,
-      ...(scopeType === 'club' ? { clubId: targetId } : { userUuid: targetId }),
+      ...(scopeType === 'space' ? { spaceId: targetId } : { userUuid: targetId }),
       sourceQualifiedNodeId: sourceTarget.qualifiedNodeId,
       targetQualifiedNodeId: targetTarget.qualifiedNodeId,
       sourceDriverId: sourceTarget.driverId,
@@ -1065,6 +1114,7 @@ export async function migrateScopeBetweenNodes(params: {
       crossDriver,
       objectsMigrated,
       bytesMigrated,
+      systemQuotaDeltaBytes,
       cleanupScheduledCount: migratedSourceKeys.length,
       cleanupDelayMinutes,
       storage: updatedStorage,
@@ -1074,7 +1124,7 @@ export async function migrateScopeBetweenNodes(params: {
     await recordJobRun(db, {
       jobType: 'MIGRATE',
       ownerScope,
-      clubId: scopeType === 'club' ? targetId : null,
+      spaceId: scopeType === 'space' ? targetId : null,
       sourceQualifiedNodeId: sourceTarget.qualifiedNodeId,
       targetQualifiedNodeId: targetTarget.qualifiedNodeId,
       status: 'FAILED',
@@ -1086,24 +1136,24 @@ export async function migrateScopeBetweenNodes(params: {
   }
 }
 
-export async function migrateClubBetweenNodes(params: {
-  clubId: string;
+export async function migrateSpaceBetweenNodes(params: {
+  spaceId: string;
   targetQualifiedNodeId: string;
   cleanupDelayMinutes?: number;
   db: PluginDbScope;
   router: StorageDriverRouter;
   coreAdmin: PluginCoreAdminScope;
-}): Promise<MigrateClubNodeResult> {
+}): Promise<MigrateSpaceNodeResult> {
   const result = await migrateScopeBetweenNodes({
-    scopeType: 'club',
-    targetId: params.clubId,
+    scopeType: 'space',
+    targetId: params.spaceId,
     targetQualifiedNodeId: params.targetQualifiedNodeId,
     cleanupDelayMinutes: params.cleanupDelayMinutes,
     db: params.db,
     router: params.router,
     coreAdmin: params.coreAdmin,
   });
-  return { ...result, clubId: params.clubId };
+  return { ...result, spaceId: params.spaceId };
 }
 
 export async function migrateUserBetweenNodes(params: {
@@ -1124,6 +1174,561 @@ export async function migrateUserBetweenNodes(params: {
     coreAdmin: params.coreAdmin,
   });
   return { ...result, userUuid: params.userUuid };
+}
+
+/**
+ * Ebene 1 — Feingranulare In-Scope Einzel- & Datensatz-Migration (Tiering):
+ * Verschiebt gezielt einzelne Objekt-Keys, ein Präfix oder eine `entityUri`
+ * innerhalb desselben Eigentümer-Scopes auf einen anderen erlaubten Node/Pool,
+ * aktualisiert `storage_object_locations` atomar und korrigiert die Core-System-Quota
+ * bei Wechseln zwischen System-Pool und eigenem BYO-Pool.
+ */
+export async function migrateScopeObjects(params: {
+  scopeType: StorageOwnerScopeType;
+  targetId: string;
+  objectKeys?: string[];
+  prefix?: string;
+  entityUri?: string;
+  targetQualifiedNodeId: string;
+  cleanupDelayMinutes?: number;
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+  coreAdmin?: PluginCoreAdminScope;
+  selfServiceStorage?: PluginSelfServiceStorageScope;
+}): Promise<MigrateScopeObjectsResult> {
+  const {
+    scopeType,
+    targetId,
+    db,
+    router,
+    coreAdmin,
+    selfServiceStorage,
+  } = params;
+  const cleanupDelayMinutes = params.cleanupDelayMinutes ?? 0;
+  const ownerScope = formatOwnerScope(scopeType, targetId);
+
+  const hasKeys = Array.isArray(params.objectKeys) && params.objectKeys.length > 0;
+  const hasPrefix = typeof params.prefix === 'string' && params.prefix.trim().length > 0;
+  const hasEntity = typeof params.entityUri === 'string' && params.entityUri.trim().length > 0;
+
+  if (!hasKeys && !hasPrefix && !hasEntity) {
+    throw new StorageValidationError(
+      'Bitte gib mindestens objectKeys, prefix oder entityUri für die Einzel-Migration an.',
+      'EMPTY_MIGRATION_SELECTION'
+    );
+  }
+
+  const allNodes = await router.listAllNodes();
+  const descriptorByQualified = new Map(allNodes.map((n) => [n.qualifiedNodeId, n]));
+  const targetTarget = await router.resolveDriverAndNode(params.targetQualifiedNodeId);
+  const targetDescriptor = assertNodeAllowedForScope(
+    descriptorByQualified.get(targetTarget.qualifiedNodeId) ??
+      allNodes.find(
+        (n) => n.driverId === targetTarget.driverId && n.nodeId === targetTarget.nodeId
+      ),
+    targetTarget.qualifiedNodeId,
+    ownerScope
+  );
+  const targetIsByo = isNodeByoForOwner(targetDescriptor, ownerScope);
+  const targetPoolKind = inferPoolKindForNode(targetDescriptor, ownerScope);
+
+  // Aktuellen Scope-Status für Fallback-Node & Quota-Prüfung laden
+  const currentStorage: StorageStatusSnapshotDTO | null = selfServiceStorage
+    ? await selfServiceStorage.getOwnStorageStatus()
+    : scopeType === 'user'
+      ? (await coreAdmin?.storageQuota?.getUserStorage(targetId)) ?? null
+      : (await coreAdmin?.storageQuota?.getSpaceStorage(targetId)) ?? null;
+
+  const fallbackNodeId = currentStorage?.nodeId ?? 'default';
+
+  // Ziel-Auswahl auf konkrete Objektliste auflösen
+  const candidates = new Map<
+    string,
+    {
+      key: string;
+      sourceQualifiedNodeId: string;
+      pluginId: string | null;
+      entityUri: string | null;
+      estimatedSize: number;
+      etag?: string;
+    }
+  >();
+
+  if (hasKeys) {
+    for (const rawKey of params.objectKeys!) {
+      const validKey = validateObjectKeyForScope(rawKey, scopeType, targetId);
+      const tracked = await getObjectLocation(db, validKey);
+      const sourceQualifiedNodeId =
+        tracked?.qualifiedNodeId ?? (await router.resolveDriverAndNode(fallbackNodeId)).qualifiedNodeId;
+      candidates.set(validKey, {
+        key: validKey,
+        sourceQualifiedNodeId,
+        pluginId: tracked?.pluginId ?? deriveScopeAndPluginFromKey(validKey)?.pluginId ?? null,
+        entityUri: tracked?.entityUri ?? null,
+        estimatedSize: tracked?.sizeBytes ?? 0,
+        etag: tracked?.etag ?? undefined,
+      });
+    }
+  }
+
+  if (hasEntity) {
+    const validEntityUri = validateEntityUri(params.entityUri);
+    const trackedByEntity = await listObjectLocations(db, {
+      ownerScope,
+      entityUri: validEntityUri,
+      limit: 1000,
+    });
+    for (const loc of trackedByEntity) {
+      candidates.set(loc.objectKey, {
+        key: loc.objectKey,
+        sourceQualifiedNodeId: loc.qualifiedNodeId,
+        pluginId: loc.pluginId,
+        entityUri: loc.entityUri,
+        estimatedSize: loc.sizeBytes,
+        etag: loc.etag ?? undefined,
+      });
+    }
+  }
+
+  if (hasPrefix) {
+    const validPrefix = validateObjectPrefixForScope(params.prefix, scopeType, targetId);
+    const trackedByPrefix = await listObjectLocations(db, {
+      ownerScope,
+      prefix: validPrefix,
+      limit: 1000,
+    });
+    for (const loc of trackedByPrefix) {
+      candidates.set(loc.objectKey, {
+        key: loc.objectKey,
+        sourceQualifiedNodeId: loc.qualifiedNodeId,
+        pluginId: loc.pluginId,
+        entityUri: loc.entityUri,
+        estimatedSize: loc.sizeBytes,
+        etag: loc.etag ?? undefined,
+      });
+    }
+    // Auch aktive Quelle direkt scannen, falls Objekte noch nicht in location-Tabelle stehen
+    const fallbackTarget = await router.resolveDriverAndNode(fallbackNodeId);
+    const listed = await fallbackTarget.driver.listObjects({
+      nodeId: fallbackTarget.nodeId,
+      prefix: validPrefix,
+      limit: 1000,
+    });
+    for (const obj of listed.objects) {
+      if (!candidates.has(obj.key)) {
+        candidates.set(obj.key, {
+          key: obj.key,
+          sourceQualifiedNodeId: fallbackTarget.qualifiedNodeId,
+          pluginId: deriveScopeAndPluginFromKey(obj.key)?.pluginId ?? null,
+          entityUri: null,
+          estimatedSize: obj.size,
+          etag: obj.etag,
+        });
+      }
+    }
+  }
+
+  const workItems = Array.from(candidates.values());
+  if (workItems.length === 0) {
+    throw new StorageValidationError(
+      'Keine passenden Objekte für die ausgewählte Einzel-Migration gefunden.',
+      'NO_OBJECTS_MATCHED',
+      404
+    );
+  }
+
+  // Größen und System-Quota-Delta vorab präzise bestimmen (BYO -> System muss vor Copy geprüft werden!)
+  let plannedSystemDelta = 0;
+  const resolvedItems: Array<{
+    key: string;
+    sourceTarget: ResolvedDriverTarget;
+    sourceIsByo: boolean;
+    pluginId: string | null;
+    entityUri: string | null;
+    sizeBytes: number;
+    etag?: string;
+  }> = [];
+
+  let objectsSkipped = 0;
+  for (const item of workItems) {
+    const sourceTarget = await router.resolveDriverAndNode(item.sourceQualifiedNodeId);
+    if (sourceTarget.qualifiedNodeId === targetTarget.qualifiedNodeId) {
+      objectsSkipped += 1;
+      continue;
+    }
+
+    const stat = await sourceTarget.driver.statObject({
+      nodeId: sourceTarget.nodeId,
+      key: item.key,
+    });
+    if (!stat) {
+      throw new StorageValidationError(
+        `Quellobjekt '${item.key}' wurde auf Node '${sourceTarget.qualifiedNodeId}' nicht gefunden.`,
+        'SOURCE_OBJECT_NOT_FOUND',
+        404
+      );
+    }
+
+    const sourceDesc = descriptorByQualified.get(sourceTarget.qualifiedNodeId);
+    const sourceIsByo = isNodeByoForOwner(sourceDesc, ownerScope);
+    const sizeBytes = Math.max(0, Math.trunc(stat.size));
+
+    if (sourceIsByo && !targetIsByo) {
+      plannedSystemDelta += sizeBytes;
+    } else if (!sourceIsByo && targetIsByo) {
+      plannedSystemDelta -= sizeBytes;
+    }
+
+    resolvedItems.push({
+      key: item.key,
+      sourceTarget,
+      sourceIsByo,
+      pluginId: item.pluginId,
+      entityUri: item.entityUri,
+      sizeBytes,
+      etag: stat.etag ?? item.etag,
+    });
+  }
+
+  if (plannedSystemDelta > 0 && currentStorage && currentStorage.quotaBytes !== null) {
+    const nextUsed = Math.max(0, currentStorage.usedBytes) + plannedSystemDelta;
+    if (nextUsed > currentStorage.quotaBytes) {
+      throw new StorageValidationError(
+        `System-Quota reicht nicht aus: Verschiebung von BYO auf System-Pool benötigt ${plannedSystemDelta} Bytes (verfügbar: ${Math.max(0, currentStorage.quotaBytes - currentStorage.usedBytes)} Bytes).`,
+        'STORAGE_QUOTA_EXCEEDED',
+        413
+      );
+    }
+  }
+
+  let objectsMigrated = 0;
+  let bytesMigrated = 0;
+  let actualSystemQuotaDelta = 0;
+  let cleanupScheduledCount = 0;
+  const migratedKeys: string[] = [];
+
+  try {
+    for (const item of resolvedItems) {
+      const verified = await copyAndVerifySingleObject({
+        sourceTarget: item.sourceTarget,
+        targetTarget,
+        sourceKey: item.key,
+        targetKey: item.key,
+        fallbackEtag: item.etag,
+      });
+
+      await upsertObjectLocation(db, {
+        objectKey: item.key,
+        ownerScope,
+        qualifiedNodeId: targetTarget.qualifiedNodeId,
+        driverId: targetTarget.driverId,
+        nodeId: targetTarget.nodeId,
+        poolKind: targetPoolKind,
+        pluginId: item.pluginId,
+        entityUri: item.entityUri,
+        sizeBytes: verified.sizeBytes,
+        etag: verified.etag,
+      });
+
+      if (cleanupDelayMinutes > 0) {
+        const nextRetryAt = new Date(Date.now() + cleanupDelayMinutes * 60 * 1000).toISOString();
+        await db.query(
+          `INSERT INTO cleanup_queue (driver_id, node_id, object_key, attempts, last_error, next_retry_at)
+           VALUES ($1, $2, $3, 0, NULL, $4)`,
+          [item.sourceTarget.driverId, item.sourceTarget.nodeId, item.key, nextRetryAt]
+        );
+        cleanupScheduledCount += 1;
+      } else {
+        try {
+          await item.sourceTarget.driver.deleteObject({
+            nodeId: item.sourceTarget.nodeId,
+            key: item.key,
+          });
+        } catch (delErr) {
+          const delMsg = delErr instanceof Error ? delErr.message : 'Löschen auf Quelle fehlgeschlagen.';
+          const nextRetryAt = new Date(Date.now() + 60 * 1000).toISOString();
+          await db.query(
+            `INSERT INTO cleanup_queue (driver_id, node_id, object_key, attempts, last_error, next_retry_at)
+             VALUES ($1, $2, $3, 1, $4, $5)`,
+            [item.sourceTarget.driverId, item.sourceTarget.nodeId, item.key, delMsg, nextRetryAt]
+          );
+          cleanupScheduledCount += 1;
+        }
+      }
+
+      if (item.sourceIsByo && !targetIsByo) {
+        actualSystemQuotaDelta += verified.sizeBytes;
+      } else if (!item.sourceIsByo && targetIsByo) {
+        actualSystemQuotaDelta -= verified.sizeBytes;
+      }
+
+      objectsMigrated += 1;
+      bytesMigrated += verified.sizeBytes;
+      migratedKeys.push(item.key);
+    }
+
+    // System-Quota-Verbrauch im Core korrigieren, falls System <-> BYO gewechselt wurde
+    let updatedStorage: StorageStatusSnapshotDTO | null = currentStorage;
+    if (actualSystemQuotaDelta !== 0 && coreAdmin?.storageQuota) {
+      const baseUsed = Math.max(0, currentStorage?.usedBytes ?? 0);
+      const nextSystemUsed = Math.max(0, baseUsed + actualSystemQuotaDelta);
+      try {
+        const reconciled =
+          scopeType === 'user'
+            ? await coreAdmin.storageQuota.reconcileUserUsage(targetId, nextSystemUsed)
+            : await coreAdmin.storageQuota.reconcileSpaceUsage(targetId, nextSystemUsed);
+        if (reconciled) {
+          updatedStorage = reconciled;
+        }
+      } catch {
+        // Im reinen Self-Service ohne Sysadmin-Recht darf Reconcile-403 den erfolgreichen Transfer nicht abbrechen
+      }
+    }
+
+    await recordJobRun(db, {
+      jobType: 'MIGRATE_OBJECTS',
+      ownerScope,
+      spaceId: scopeType === 'space' ? targetId : null,
+      sourceQualifiedNodeId: resolvedItems[0]?.sourceTarget.qualifiedNodeId ?? null,
+      targetQualifiedNodeId: targetTarget.qualifiedNodeId,
+      status: 'SUCCEEDED',
+      objectsProcessed: objectsMigrated,
+      bytesProcessed: bytesMigrated,
+      summary: `Einzel-Migration (${ownerScope}): ${objectsMigrated} Objekte (${bytesMigrated} Bytes) nach ${targetTarget.qualifiedNodeId} verschoben (System-Quota-Delta: ${actualSystemQuotaDelta >= 0 ? '+' : ''}${actualSystemQuotaDelta} Bytes).`,
+    });
+
+    return {
+      scopeType,
+      targetId,
+      ownerScope,
+      targetQualifiedNodeId: targetTarget.qualifiedNodeId,
+      targetPoolKind,
+      objectsMigrated,
+      objectsSkipped,
+      bytesMigrated,
+      systemQuotaDeltaBytes: actualSystemQuotaDelta,
+      cleanupScheduledCount,
+      migratedKeys,
+      storage: updatedStorage,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Einzel-Migration fehlgeschlagen.';
+    await recordJobRun(db, {
+      jobType: 'MIGRATE_OBJECTS',
+      ownerScope,
+      spaceId: scopeType === 'space' ? targetId : null,
+      targetQualifiedNodeId: targetTarget.qualifiedNodeId,
+      status: 'FAILED',
+      objectsProcessed: objectsMigrated,
+      bytesProcessed: bytesMigrated,
+      summary: `Einzel-Migration (${ownerScope}) fehlgeschlagen: ${message}`,
+    });
+    throw err;
+  }
+}
+
+/**
+ * Ebene 2 — Verifizierte, serverseitige Cross-Scope-Objektkopie:
+ * Begleitet Fach-Plugins beim berechtigten Kopieren von Datensätzen inkl. Metadaten
+ * über Eigentümergrenzen hinweg (z. B. Vereins-Space -> persönlicher Benutzer-Storage),
+ * ohne die Quelldateien zu löschen und ohne Browser-Download/Re-Upload.
+ */
+export async function copyObjectsAcrossScopes(params: {
+  sourceScopeType: StorageOwnerScopeType;
+  sourceTargetId: string;
+  targetScopeType: StorageOwnerScopeType;
+  targetTargetId: string;
+  items: CopyScopeObjectItemInput[];
+  targetNodeId?: string;
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+  coreAdmin?: PluginCoreAdminScope;
+}): Promise<CopyScopeObjectsResult> {
+  const {
+    sourceScopeType,
+    sourceTargetId,
+    targetScopeType,
+    targetTargetId,
+    items,
+    db,
+    router,
+    coreAdmin,
+  } = params;
+
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new StorageValidationError(
+      'Mindestens ein Objekt-Paar (sourceKey, targetKey) ist für die Cross-Scope-Kopie erforderlich.',
+      'EMPTY_COPY_SELECTION'
+    );
+  }
+
+  const sourceOwnerScope = formatOwnerScope(sourceScopeType, sourceTargetId);
+  const targetOwnerScope = formatOwnerScope(targetScopeType, targetTargetId);
+
+  const allNodes = await router.listAllNodes();
+  const descriptorByQualified = new Map(allNodes.map((n) => [n.qualifiedNodeId, n]));
+
+  const sourceStorage =
+    sourceScopeType === 'user'
+      ? (await coreAdmin?.storageQuota?.getUserStorage(sourceTargetId)) ?? null
+      : (await coreAdmin?.storageQuota?.getSpaceStorage(sourceTargetId)) ?? null;
+
+  const targetStorage =
+    targetScopeType === 'user'
+      ? (await coreAdmin?.storageQuota?.getUserStorage(targetTargetId)) ?? null
+      : (await coreAdmin?.storageQuota?.getSpaceStorage(targetTargetId)) ?? null;
+
+  const rawTargetNodeId = params.targetNodeId ?? targetStorage?.nodeId ?? 'default';
+  const targetTarget = await router.resolveDriverAndNode(rawTargetNodeId);
+  const targetDescriptor = assertNodeAllowedForScope(
+    descriptorByQualified.get(targetTarget.qualifiedNodeId) ??
+      allNodes.find(
+        (n) => n.driverId === targetTarget.driverId && n.nodeId === targetTarget.nodeId
+      ),
+    targetTarget.qualifiedNodeId,
+    targetOwnerScope
+  );
+  const targetIsByo = isNodeByoForOwner(targetDescriptor, targetOwnerScope);
+  const targetPoolKind = inferPoolKindForNode(targetDescriptor, targetOwnerScope);
+
+  const resolvedCopies: Array<{
+    sourceKey: string;
+    targetKey: string;
+    sourceTarget: ResolvedDriverTarget;
+    pluginId: string | null;
+    entityUri: string | null;
+    sizeBytes: number;
+    etag?: string;
+  }> = [];
+
+  let totalBytesPlanned = 0;
+  for (const item of items) {
+    const sourceKey = validateObjectKeyForScope(item.sourceKey, sourceScopeType, sourceTargetId);
+    const targetKey = validateObjectKeyForScope(item.targetKey, targetScopeType, targetTargetId);
+    const entityUri = item.entityUri ? validateEntityUri(item.entityUri) : null;
+
+    const tracked = await getObjectLocation(db, sourceKey);
+    const sourceTarget = await router.resolveDriverAndNode(
+      tracked?.qualifiedNodeId ?? sourceStorage?.nodeId ?? 'default'
+    );
+    const stat = await sourceTarget.driver.statObject({
+      nodeId: sourceTarget.nodeId,
+      key: sourceKey,
+    });
+    if (!stat) {
+      throw new StorageValidationError(
+        `Quellobjekt '${sourceKey}' wurde auf Node '${sourceTarget.qualifiedNodeId}' nicht gefunden.`,
+        'SOURCE_OBJECT_NOT_FOUND',
+        404
+      );
+    }
+
+    const sizeBytes = Math.max(0, Math.trunc(stat.size));
+    totalBytesPlanned += sizeBytes;
+    resolvedCopies.push({
+      sourceKey,
+      targetKey,
+      sourceTarget,
+      pluginId: item.pluginId ?? tracked?.pluginId ?? deriveScopeAndPluginFromKey(targetKey)?.pluginId ?? null,
+      entityUri,
+      sizeBytes,
+      etag: stat.etag,
+    });
+  }
+
+  // Ziel-System-Quota vorab prüfen (wenn Ziel kein eigener BYO-Node ist)
+  if (!targetIsByo && targetStorage && targetStorage.quotaBytes !== null) {
+    if (Math.max(0, targetStorage.usedBytes) + totalBytesPlanned > targetStorage.quotaBytes) {
+      throw new StorageValidationError(
+        `Ziel-Quota von '${targetOwnerScope}' reicht nicht aus (${totalBytesPlanned} Bytes benötigt).`,
+        'STORAGE_QUOTA_EXCEEDED',
+        413
+      );
+    }
+  }
+
+  let objectsCopied = 0;
+  let bytesCopied = 0;
+  const copiedKeys: string[] = [];
+
+  try {
+    for (const entry of resolvedCopies) {
+      const verified = await copyAndVerifySingleObject({
+        sourceTarget: entry.sourceTarget,
+        targetTarget,
+        sourceKey: entry.sourceKey,
+        targetKey: entry.targetKey,
+        fallbackEtag: entry.etag,
+      });
+
+      await upsertObjectLocation(db, {
+        objectKey: entry.targetKey,
+        ownerScope: targetOwnerScope,
+        qualifiedNodeId: targetTarget.qualifiedNodeId,
+        driverId: targetTarget.driverId,
+        nodeId: targetTarget.nodeId,
+        poolKind: targetPoolKind,
+        pluginId: entry.pluginId,
+        entityUri: entry.entityUri,
+        sizeBytes: verified.sizeBytes,
+        etag: verified.etag,
+      });
+
+      objectsCopied += 1;
+      bytesCopied += verified.sizeBytes;
+      copiedKeys.push(entry.targetKey);
+    }
+
+    const targetSystemQuotaDeltaBytes = targetIsByo ? 0 : bytesCopied;
+    if (targetSystemQuotaDeltaBytes > 0 && coreAdmin?.storageQuota) {
+      const nextUsed = Math.max(0, targetStorage?.usedBytes ?? 0) + targetSystemQuotaDeltaBytes;
+      try {
+        if (targetScopeType === 'user') {
+          await coreAdmin.storageQuota.reconcileUserUsage(targetTargetId, nextUsed);
+        } else {
+          await coreAdmin.storageQuota.reconcileSpaceUsage(targetTargetId, nextUsed);
+        }
+      } catch {
+        // Optional, falls Aufrufer kein Sysadmin-Reconcile besitzt
+      }
+    }
+
+    await recordJobRun(db, {
+      jobType: 'COPY_OBJECTS',
+      ownerScope: targetOwnerScope,
+      spaceId: targetScopeType === 'space' ? targetTargetId : null,
+      sourceQualifiedNodeId: resolvedCopies[0]?.sourceTarget.qualifiedNodeId ?? null,
+      targetQualifiedNodeId: targetTarget.qualifiedNodeId,
+      status: 'SUCCEEDED',
+      objectsProcessed: objectsCopied,
+      bytesProcessed: bytesCopied,
+      summary: `Cross-Scope-Kopie (${sourceOwnerScope} -> ${targetOwnerScope}): ${objectsCopied} Objekte (${bytesCopied} Bytes) verifiziert auf ${targetTarget.qualifiedNodeId} kopiert.`,
+    });
+
+    return {
+      sourceOwnerScope,
+      targetOwnerScope,
+      targetQualifiedNodeId: targetTarget.qualifiedNodeId,
+      targetPoolKind,
+      objectsCopied,
+      bytesCopied,
+      targetSystemQuotaDeltaBytes,
+      copiedKeys,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Cross-Scope-Kopie fehlgeschlagen.';
+    await recordJobRun(db, {
+      jobType: 'COPY_OBJECTS',
+      ownerScope: targetOwnerScope,
+      spaceId: targetScopeType === 'space' ? targetTargetId : null,
+      targetQualifiedNodeId: targetTarget.qualifiedNodeId,
+      status: 'FAILED',
+      objectsProcessed: objectsCopied,
+      bytesProcessed: bytesCopied,
+      summary: `Cross-Scope-Kopie (${sourceOwnerScope} -> ${targetOwnerScope}) fehlgeschlagen: ${message}`,
+    });
+    throw err;
+  }
 }
 
 export async function listCleanupQueue(

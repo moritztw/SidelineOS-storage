@@ -5,7 +5,7 @@ import type {
   SidelinePlugin,
 } from '@sidelineos/plugin-sdk';
 
-export const SIDELINE_SDK_VERSION = '2.0' as const;
+export const SIDELINE_SDK_VERSION = '3.0' as const;
 
 export const PRIVILEGIERTE_CAPABILITIES: readonly PrivilegiertePluginPermission[] = [
   'storage:provider',
@@ -15,6 +15,9 @@ export const PRIVILEGIERTE_CAPABILITIES: readonly PrivilegiertePluginPermission[
   'core:plugins-manage',
   'core:storage-quota-manage',
   'core:storage-nodes-manage',
+  'core:analytics-read',
+  'core:space-lock',
+  'public:routes',
   'notifications:channel',
   'dev:git-install',
 ] as const;

@@ -1,11 +1,12 @@
 {
   "id": "storage",
   "name": "Storage & Quotas",
-  "kurzbeschreibung": "Backend-agnostische Speicher-, Quota-, Migrations- und Datenhandling-Schicht für SidelineOS.",
-  "description": "Backend-agnostische Speicher-, Quota-, Migrations- und Datenhandling-Schicht für SidelineOS.",
-  "version": "1.0.0",
-  "sdkVersion": "2.0",
-  "minCoreVersion": "0.2.0",
+  "kurzbeschreibung": "Backend-agnostische Speicher-, Quota-, Multi-Pool-, Standort- und Migrationsschicht für SidelineOS.",
+  "description": "Backend-agnostische Speicher-, Quota-, Multi-Pool-, Standort- und Migrationsschicht für SidelineOS.",
+  "version": "0.3.0",
+  "sdkVersion": "3.0",
+  "minCoreVersion": "0.3.0",
+  "catalogCategory": "core",
   "author": "SidelineOS",
   "license": "AGPL-3.0",
   "repositoryUrl": "https://github.com/moritztw/SidelineOS-storage",
@@ -13,7 +14,7 @@
   "permissions": [
     "db:plugin-schema",
     "ui:account-panel",
-    "ui:club-panel",
+    "ui:space-panel",
     "ui:system-panel",
     "storage:provider",
     "core:storage-quota-manage",
@@ -21,7 +22,7 @@
   ],
   "navigation": {
     "surface": "system",
-    "scopes": ["global"],
+    "scopes": ["user", "space", "global"],
     "settingsPanels": [
       {
         "id": "account-storage",
@@ -32,13 +33,13 @@
         "routeSegment": "my-storage"
       },
       {
-        "id": "club-storage",
-        "target": "club",
+        "id": "space-storage",
+        "target": "space",
         "group": "Speicher",
-        "label": "Vereins-Speicher",
-        "labelEn": "Club Storage",
-        "routeSegment": "club-storage",
-        "requiredClubRoles": ["CLUB_ADMIN"]
+        "label": "Space-Speicher",
+        "labelEn": "Space Storage",
+        "routeSegment": "space-storage",
+        "requiredRoles": ["SPACE_ADMIN"]
       },
       {
         "id": "storage-overview",

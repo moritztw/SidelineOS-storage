@@ -56,9 +56,9 @@ export function StorageOverviewPanel({
     try {
       const [statusRes, driversRes, cleanupRes, jobsRes] = await Promise.all([
         api.getStatus(),
-        api.listDrivers(),
+        api.getDrivers(),
         api.listCleanupQueue(100),
-        api.listJobRuns(25),
+        api.listJobs(25),
       ]);
       setStatus(statusRes);
       setDriversData(driversRes);
@@ -80,7 +80,7 @@ export function StorageOverviewPanel({
     setCheckingNodeKey(qualifiedNodeId);
     setError(null);
     try {
-      const result = await api.checkDriverNodeHealth(driverId, nodeId);
+      const result = await api.checkNodeHealth(driverId, nodeId);
       setHealthByNode((prev) => ({ ...prev, [qualifiedNodeId]: result }));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Health-Check fehlgeschlagen.');
@@ -115,7 +115,7 @@ export function StorageOverviewPanel({
     setError(null);
     setFeedback(null);
     try {
-      const res = await api.processCleanupQueue({ includeScheduled, limit: 100 });
+      const res = await api.processCleanupQueue(includeScheduled);
       setFeedback(
         locale === 'en'
           ? `Cleanup completed: ${res.deleted} of ${res.processed} deleted, ${res.rescheduled} rescheduled.`
@@ -162,7 +162,7 @@ export function StorageOverviewPanel({
             void loadAll();
           }}
           disabled={loading}
-          className="inline-flex items-center gap-2 rounded-lg border border-sl-border-strong bg-sl-elevated px-4 py-2 text-xs font-medium text-sl-heading whitespace-nowrap shrink-0 transition-colors hover:border-sl-accent disabled:opacity-50"
+          className="inline-flex items-center gap-2 rounded-sl-md border border-sl-border-strong bg-sl-elevated px-4 py-2 text-xs font-medium text-sl-heading whitespace-nowrap shrink-0 transition-colors hover:border-sl-accent disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           <span>{t.refresh}</span>
@@ -173,7 +173,7 @@ export function StorageOverviewPanel({
       {error && (
         <div
           role="alert"
-          className="rounded-xl border border-sl-danger bg-sl-surface px-4 py-3 text-sm text-sl-danger-text"
+          className="rounded-sl-lg border border-sl-danger bg-sl-surface px-4 py-3 text-sm text-sl-danger-text"
         >
           {error}
         </div>
@@ -181,14 +181,14 @@ export function StorageOverviewPanel({
       {feedback && (
         <div
           role="status"
-          className="rounded-xl border border-sl-border-strong bg-sl-surface px-4 py-3 text-sm text-sl-success-text"
+          className="rounded-sl-lg border border-sl-border-strong bg-sl-surface px-4 py-3 text-sm text-sl-success-text"
         >
           {feedback}
         </div>
       )}
 
-      {/* KPI Strip — flache Single-Elevation-Fläche mit Hairline-Dividers */}
-      <section className="grid grid-cols-2 divide-y divide-sl-border rounded-xl border border-sl-border bg-sl-surface sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+      {/* KPI Strip */}
+      <section className="grid grid-cols-2 divide-y divide-sl-border rounded-sl-lg border border-sl-border bg-sl-surface sm:grid-cols-4 sm:divide-x sm:divide-y-0">
         <div className="px-5 py-4">
           <div className="text-xs text-sl-muted">{t.kpiDrivers}</div>
           <div className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-sl-heading">
@@ -219,7 +219,7 @@ export function StorageOverviewPanel({
         </div>
       </section>
 
-      {/* Capabilities Status Bar (clean inline text, no pills) */}
+      {/* Capabilities Status Bar */}
       {status && (
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-y border-sl-border py-3 text-xs text-sl-muted">
           <span className="font-medium text-sl-heading">{t.capabilitiesTitle}</span>
@@ -236,7 +236,7 @@ export function StorageOverviewPanel({
       )}
 
       {/* Section 1: Registrierte Storage-Driver-Plugins */}
-      <section className="rounded-xl border border-sl-border bg-sl-surface">
+      <section className="rounded-sl-lg border border-sl-border bg-sl-surface">
         <div className="border-b border-sl-border px-6 py-4">
           <h2 className="text-base font-semibold text-sl-heading">{t.driversSectionTitle}</h2>
           <p className="mt-1 text-xs text-sl-muted">{t.driversSectionDesc}</p>
@@ -334,7 +334,7 @@ export function StorageOverviewPanel({
       </section>
 
       {/* Section 2: Aggregierte Nodes über alle Driver */}
-      <section className="rounded-xl border border-sl-border bg-sl-surface">
+      <section className="rounded-sl-lg border border-sl-border bg-sl-surface">
         <div className="border-b border-sl-border px-6 py-4">
           <h2 className="text-base font-semibold text-sl-heading">{t.nodesSectionTitle}</h2>
           <p className="mt-1 text-xs text-sl-muted">{t.nodesSectionDesc}</p>
@@ -381,7 +381,7 @@ export function StorageOverviewPanel({
                   return (
                     <tr
                       key={node.qualifiedNodeId}
-                      className="transition-colors hover:bg-sl-elevated/40"
+                      className="transition-colors hover:bg-sl-hover/40"
                     >
                       <td className="px-6 py-3.5 align-top">
                         <div className="flex flex-wrap items-center gap-2">
@@ -405,7 +405,7 @@ export function StorageOverviewPanel({
 
                       <td className="px-4 py-3.5 align-top text-xs text-sl-muted">
                         <div className="font-mono text-sl-primary">{node.driverId}</div>
-                        <div className="mt-0.5 truncate max-w-xs">
+                        <div className="mt-0.5 max-w-xs truncate">
                           {[node.bucket, node.region, node.endpoint].filter(Boolean).join(' · ') ||
                             '—'}
                         </div>
@@ -453,7 +453,7 @@ export function StorageOverviewPanel({
                               )
                             }
                             disabled={isChecking}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-sl-md border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-50"
                           >
                             <Activity className="h-3.5 w-3.5" />
                             <span>{isChecking ? t.checkingHealth : t.checkHealth}</span>
@@ -464,7 +464,7 @@ export function StorageOverviewPanel({
                               type="button"
                               onClick={() => void handleSetDefaultNode(node.qualifiedNodeId)}
                               disabled={isSettingDefault}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border-strong bg-sl-elevated px-3 py-1.5 text-xs font-medium text-sl-heading whitespace-nowrap transition-colors hover:border-sl-accent disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 rounded-sl-md border border-sl-border-strong bg-sl-elevated px-3 py-1.5 text-xs font-medium text-sl-heading whitespace-nowrap transition-colors hover:border-sl-accent disabled:opacity-50"
                             >
                               <Check className="h-3.5 w-3.5" />
                               <span>
@@ -484,7 +484,7 @@ export function StorageOverviewPanel({
       </section>
 
       {/* Section 3: Zentrale Cleanup-Queue */}
-      <section className="rounded-xl border border-sl-border bg-sl-surface">
+      <section className="rounded-sl-lg border border-sl-border bg-sl-surface">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-sl-border px-6 py-4">
           <div>
             <h2 className="text-base font-semibold text-sl-heading">{t.cleanupSectionTitle}</h2>
@@ -496,7 +496,7 @@ export function StorageOverviewPanel({
                 type="button"
                 onClick={() => void handleProcessCleanup(false)}
                 disabled={processingCleanup || cleanupDueCount === 0}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3.5 py-2 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover disabled:opacity-45"
+                className="inline-flex items-center gap-1.5 rounded-sl-md bg-sl-accent px-3.5 py-2 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover disabled:opacity-45"
               >
                 <Play className="h-3.5 w-3.5" />
                 <span>
@@ -507,19 +507,19 @@ export function StorageOverviewPanel({
               </button>
 
               {confirmProcessAll ? (
-                <div className="inline-flex items-center gap-2 rounded-lg border border-sl-border-strong bg-sl-canvas px-3 py-1.5 text-xs">
+                <div className="inline-flex items-center gap-2 rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-1.5 text-xs">
                   <span className="text-sl-warning-text">{t.confirmProcessAll}</span>
                   <button
                     type="button"
                     onClick={() => void handleProcessCleanup(true)}
-                    className="rounded-md bg-sl-accent px-2.5 py-1 font-semibold text-sl-accent-contrast whitespace-nowrap"
+                    className="rounded-sl-sm bg-sl-accent px-2.5 py-1 font-semibold text-sl-accent-contrast whitespace-nowrap"
                   >
                     {t.confirm}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmProcessAll(false)}
-                    className="rounded-md border border-sl-border px-2.5 py-1 text-sl-muted hover:text-sl-heading whitespace-nowrap"
+                    className="rounded-sl-sm border border-sl-border px-2.5 py-1 text-sl-muted hover:text-sl-heading whitespace-nowrap"
                   >
                     {t.cancel}
                   </button>
@@ -529,7 +529,7 @@ export function StorageOverviewPanel({
                   type="button"
                   onClick={() => setConfirmProcessAll(true)}
                   disabled={processingCleanup}
-                  className="rounded-lg border border-sl-border bg-sl-canvas px-3.5 py-2 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
+                  className="rounded-sl-md border border-sl-border bg-sl-canvas px-3.5 py-2 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
                 >
                   {t.processAll}
                 </button>
@@ -557,7 +557,7 @@ export function StorageOverviewPanel({
                 {cleanupEntries.map((entry) => {
                   const isDue = new Date(entry.nextRetryAt).getTime() <= Date.now();
                   return (
-                    <tr key={entry.id} className="transition-colors hover:bg-sl-elevated/40">
+                    <tr key={entry.id} className="transition-colors hover:bg-sl-hover/40">
                       <td className="px-6 py-3 font-mono text-xs text-sl-heading whitespace-nowrap">
                         {entry.qualifiedNodeId}
                       </td>
@@ -583,14 +583,14 @@ export function StorageOverviewPanel({
                             <button
                               type="button"
                               onClick={() => void handleRemoveCleanupEntry(entry.id)}
-                              className="rounded-md bg-sl-danger px-2.5 py-1 font-medium text-white whitespace-nowrap"
+                              className="rounded-sl-sm bg-sl-danger px-2.5 py-1 font-medium text-white whitespace-nowrap"
                             >
                               {t.confirm}
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteId(null)}
-                              className="rounded-md border border-sl-border px-2.5 py-1 text-sl-muted hover:text-sl-heading whitespace-nowrap"
+                              className="rounded-sl-sm border border-sl-border px-2.5 py-1 text-sl-muted hover:text-sl-heading whitespace-nowrap"
                             >
                               {t.cancel}
                             </button>
@@ -600,7 +600,7 @@ export function StorageOverviewPanel({
                             type="button"
                             onClick={() => setConfirmDeleteId(entry.id)}
                             aria-label={`${t.deleteAction} ${entry.objectKey}`}
-                            className="inline-flex items-center gap-1 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs text-sl-muted transition-colors hover:border-sl-danger hover:text-sl-danger-text whitespace-nowrap"
+                            className="inline-flex items-center gap-1 rounded-sl-sm border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs text-sl-muted transition-colors hover:border-sl-danger hover:text-sl-danger-text whitespace-nowrap"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                             <span>{t.deleteAction}</span>
@@ -617,7 +617,7 @@ export function StorageOverviewPanel({
       </section>
 
       {/* Section 4: Job-Verlauf */}
-      <section className="rounded-xl border border-sl-border bg-sl-surface">
+      <section className="rounded-sl-lg border border-sl-border bg-sl-surface">
         <div className="border-b border-sl-border px-6 py-4">
           <h2 className="text-base font-semibold text-sl-heading">{t.jobsSectionTitle}</h2>
           <p className="mt-1 text-xs text-sl-muted">{t.jobsSectionDesc}</p>
@@ -645,17 +645,21 @@ export function StorageOverviewPanel({
                       ? t.jobReconcile
                       : job.jobType === 'MIGRATE'
                         ? t.jobMigrate
-                        : t.jobCleanup;
-                  const scopeRaw = job.ownerScope ?? (job.clubId ? `club:${job.clubId}` : null);
+                        : job.jobType === 'MIGRATE_OBJECTS'
+                          ? t.jobMigrateObjects
+                          : job.jobType === 'COPY_OBJECTS'
+                            ? t.jobCopyObjects
+                            : t.jobCleanup;
+
+                  const scopeRaw = job.ownerScope ?? (job.spaceId ? `space:${job.spaceId}` : null);
                   const scopeDisplay = scopeRaw?.startsWith('user:')
                     ? { kind: t.scopeUserLabel, target: scopeRaw.slice('user:'.length) }
-                    : scopeRaw?.startsWith('club:')
-                      ? { kind: t.scopeClubLabel, target: scopeRaw.slice('club:'.length) }
-                      : scopeRaw?.startsWith('team:')
-                        ? { kind: t.scopeTeamLabel, target: scopeRaw.slice('team:'.length) }
-                        : scopeRaw
-                          ? { kind: '', target: scopeRaw }
-                          : null;
+                    : scopeRaw?.startsWith('space:')
+                      ? { kind: t.scopeSpaceLabel, target: scopeRaw.slice('space:'.length) }
+                      : scopeRaw
+                        ? { kind: '', target: scopeRaw }
+                        : null;
+
                   return (
                     <tr key={job.id} className="transition-colors hover:bg-sl-hover/40">
                       <td className="px-6 py-3 align-top">
@@ -684,7 +688,7 @@ export function StorageOverviewPanel({
                             <span className="text-sl-primary">{job.targetQualifiedNodeId}</span>
                           </span>
                         ) : (
-                          job.sourceQualifiedNodeId ?? '—'
+                          job.targetQualifiedNodeId ?? job.sourceQualifiedNodeId ?? '—'
                         )}
                       </td>
                       <td

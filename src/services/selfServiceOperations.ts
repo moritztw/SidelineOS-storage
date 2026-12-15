@@ -1,16 +1,21 @@
 import type {
-  BenutzerSpeicherStatus,
-  ClubSpeicherStatus,
   PluginBackendAnfrage,
   PluginBackendKontext,
   PluginCoreAdminScope,
   PluginDbScope,
   PluginSelfServiceStorageScope,
+  SpaceLockInfo,
+  SpaceStatus,
+  SpaceStorageMode,
+  SpeicherStatus,
   StorageDriverAdapter,
   StorageDriverConfigField,
   StorageDriverNodeDescriptor,
 } from '@sidelineos/plugin-sdk';
 import type {
+  LocationsListResponseDTO,
+  MigrateScopeObjectsResult,
+  ScopePoolSummaryDTO,
   SelfServiceActivateResultDTO,
   SelfServiceDriverDTO,
   SelfServiceOverviewDTO,
@@ -21,16 +26,17 @@ import type {
 } from '../types/storage';
 import { parseQualifiedNodeId } from './driverContract';
 import type { StorageDriverRouter } from './driverRouter';
-import { migrateScopeBetweenNodes } from './storageOperations';
+import { listObjectLocations, summarizeLocationsByNode } from './objectLocations';
+import { migrateScopeBetweenNodes, migrateScopeObjects } from './storageOperations';
 import {
   formatOwnerScope,
   redactSecretsInText,
   StorageValidationError,
   validateByoNodeLabel,
-  validateClubId,
   validateDriverId,
   validateNodeIdSegment,
   validateQualifiedNodeId,
+  validateSpaceId,
   validateUserUuid,
 } from './validation';
 
@@ -39,13 +45,54 @@ export interface ResolvedSelfServiceContext {
   targetId: string;
   ownerScope: StorageOwnerScope;
   selfServiceStorage: PluginSelfServiceStorageScope;
+  storageMode?: SpaceStorageMode;
+  spaceStatus?: SpaceStatus;
+  isReadOnly: boolean;
+  lockInfo: SpaceLockInfo | null;
+  inheritedPoolSpaceId: string | null;
+  inheritedPoolSpaceName: string | null;
+}
+
+export class SpaceLockedError extends StorageValidationError {
+  readonly lockOwnerNode: string | null;
+  readonly lockExpiresAt: string | null;
+
+  constructor(message: string, lockInfo?: SpaceLockInfo | null) {
+    super(message, 'SPACE_LOCKED', 423);
+    this.name = 'SpaceLockedError';
+    this.lockOwnerNode = lockInfo?.ownerNode ?? null;
+    this.lockExpiresAt = lockInfo?.expiresAt ?? null;
+  }
+}
+
+export function assertSelfServiceWritable(scope: ResolvedSelfServiceContext): void {
+  if (scope.spaceStatus === 'ARCHIVED') {
+    throw new StorageValidationError(
+      'Dieser Space ist archiviert. Änderungen am Speicher oder Migrationen sind im Lesemodus gesperrt.',
+      'SPACE_ARCHIVED',
+      409
+    );
+  }
+  if (scope.spaceStatus === 'LOCKED') {
+    throw new SpaceLockedError(
+      'Dieser Space ist derzeit gesperrt (Checkout-Lock). Schreib- und Migrationsvorgänge sind vorübergehend blockiert.',
+      scope.lockInfo
+    );
+  }
+  if (scope.isReadOnly) {
+    throw new StorageValidationError(
+      'Dieser Bereich befindet sich im schreibgeschützten Modus.',
+      'SCOPE_READ_ONLY',
+      403
+    );
+  }
 }
 
 /**
- * Erzwingt strikte Scope- & Eigentümer-Prüfung für alle Self-Service-Endpunkte:
+ * Erzwingt strikte Scope- & Eigentümer-Prüfung für alle Self-Service-Endpunkte (SDK v3.0):
  * - `user`-Scope: jeder eingeloggte Benutzer ausschließlich für `user:<ctx.user.uuid>`
- * - `club`-Scope: ausschließlich `CLUB_ADMIN` dieses Vereins (oder Sysadmin) für `club:<ctx.club.id>`
- * - `team`/`system`: abgelehnt (403)
+ * - `space`-Scope: ausschließlich `SPACE_ADMIN` dieses Spaces (oder Sysadmin) für `space:<ctx.space.id>`
+ * - `system`: abgelehnt (403)
  */
 export function resolveSelfServiceContext(
   req: PluginBackendAnfrage,
@@ -53,11 +100,7 @@ export function resolveSelfServiceContext(
 ): ResolvedSelfServiceContext {
   if (req.scope === 'user') {
     if (!ctx.user?.uuid) {
-      throw new StorageValidationError(
-        'Authentifizierung erforderlich.',
-        'AUTH_REQUIRED',
-        401
-      );
+      throw new StorageValidationError('Authentifizierung erforderlich.', 'AUTH_REQUIRED', 401);
     }
     const userUuid = validateUserUuid(ctx.user.uuid);
     const ownerScope = formatOwnerScope('user', userUuid);
@@ -80,26 +123,30 @@ export function resolveSelfServiceContext(
       targetId: userUuid,
       ownerScope,
       selfServiceStorage: ctx.selfServiceStorage,
+      isReadOnly: false,
+      lockInfo: null,
+      inheritedPoolSpaceId: null,
+      inheritedPoolSpaceName: null,
     };
   }
 
-  if (req.scope === 'club') {
-    if (!ctx.club?.id) {
+  if (req.scope === 'space') {
+    if (!ctx.space?.id) {
       throw new StorageValidationError(
-        'Kein aktiver Vereinskontext vorhanden.',
-        'CLUB_CONTEXT_REQUIRED',
+        'Kein aktiver Space-Kontext vorhanden.',
+        'SPACE_CONTEXT_REQUIRED',
         400
       );
     }
-    if (ctx.clubRolle !== 'CLUB_ADMIN' && !ctx.user?.istSysadmin) {
+    if (ctx.effectiveRole !== 'SPACE_ADMIN' && !ctx.user?.istSysadmin) {
       throw new StorageValidationError(
-        'Nur Vereinsadministratoren (CLUB_ADMIN) dürfen den Vereins-Speicher verwalten.',
-        'CLUB_ADMIN_REQUIRED',
+        'Nur Space-Administratoren (SPACE_ADMIN) dürfen den Space-Speicher verwalten.',
+        'SPACE_ADMIN_REQUIRED',
         403
       );
     }
-    const clubId = validateClubId(ctx.club.id);
-    const ownerScope = formatOwnerScope('club', clubId);
+    const spaceId = validateSpaceId(ctx.space.id);
+    const ownerScope = formatOwnerScope('space', spaceId);
     if (!ctx.selfServiceStorage) {
       throw new StorageValidationError(
         'Self-Service-Storage ist in dieser SidelineOS-Core-Version oder ohne freigegebene Capability `storage:provider` nicht verfügbar.',
@@ -109,21 +156,49 @@ export function resolveSelfServiceContext(
     }
     if (ctx.selfServiceStorage.ownerScope !== ownerScope) {
       throw new StorageValidationError(
-        'Ungültige Scope-Zuordnung für Vereins-Self-Service-Storage.',
+        'Ungültige Scope-Zuordnung für Space-Self-Service-Storage.',
         'STORAGE_NODE_SCOPE_MISMATCH',
         403
       );
     }
+
+    const inheritedId =
+      ctx.space.storageMode === 'inherit_parent'
+        ? (ctx.space.speicher?.geerbterPoolSpaceId ?? ctx.space.parentSpaceId ?? ctx.space.rootSpaceId ?? null)
+        : null;
+    const inheritedCrumb =
+      inheritedId && Array.isArray(ctx.spaceBreadcrumbs)
+        ? ctx.spaceBreadcrumbs.find((c) => c.id === inheritedId)
+        : undefined;
+
+    const lockInfo: SpaceLockInfo | null =
+      ctx.lockInfo ??
+      (ctx.space.status === 'LOCKED' && ctx.space.lockOwnerNode
+        ? {
+            ownerNode: ctx.space.lockOwnerNode,
+            expiresAt: ctx.space.lockExpiresAt ?? null,
+          }
+        : null);
+
     return {
-      scopeType: 'club',
-      targetId: clubId,
+      scopeType: 'space',
+      targetId: spaceId,
       ownerScope,
       selfServiceStorage: ctx.selfServiceStorage,
+      storageMode: ctx.space.storageMode,
+      spaceStatus: ctx.space.status,
+      isReadOnly:
+        Boolean(ctx.isReadOnly) ||
+        ctx.space.status === 'ARCHIVED' ||
+        ctx.space.status === 'LOCKED',
+      lockInfo,
+      inheritedPoolSpaceId: inheritedId,
+      inheritedPoolSpaceName: inheritedCrumb?.name ?? null,
     };
   }
 
   throw new StorageValidationError(
-    'Self-Service-Storage ist nur im persönlichen Benutzer- oder Vereinskontext verfügbar.',
+    'Self-Service-Storage ist nur im persönlichen Benutzer- oder Space-Kontext verfügbar.',
     'SELF_SERVICE_FORBIDDEN',
     403
   );
@@ -176,9 +251,13 @@ function requireSelfServiceDriver(
 }
 
 function toSelfServiceStatusDTO(
-  raw: BenutzerSpeicherStatus | ClubSpeicherStatus | null,
+  raw: SpeicherStatus | null,
   ownNodes: readonly StorageDriverNodeDescriptor[],
-  allNodes: readonly StorageDriverNodeDescriptor[]
+  allNodes: readonly StorageDriverNodeDescriptor[],
+  scope: Pick<
+    ResolvedSelfServiceContext,
+    'storageMode' | 'inheritedPoolSpaceId' | 'inheritedPoolSpaceName'
+  >
 ): SelfServiceStorageStatusDTO {
   const nodeId = raw?.nodeId ?? 'default';
   const matchedOwn = ownNodes.find((n) => n.qualifiedNodeId === nodeId);
@@ -189,6 +268,9 @@ function toSelfServiceStatusDTO(
     nodeId,
     istByoNode,
     activeNodeLabel: matchedAny?.label ?? null,
+    ...(scope.storageMode ? { storageMode: scope.storageMode } : {}),
+    inheritedPoolSpaceId: raw?.geerbterPoolSpaceId ?? scope.inheritedPoolSpaceId ?? null,
+    inheritedPoolSpaceName: scope.inheritedPoolSpaceName ?? null,
     quotaBytes: raw?.quotaBytes ?? null,
     usedBytes: Math.max(0, Number(raw?.usedBytes ?? 0)),
     softLimitPercent: Number(raw?.softLimitPercent ?? 90),
@@ -198,7 +280,10 @@ function toSelfServiceStatusDTO(
   };
 }
 
-function evaluateSwitchBackToSystem(storage: SelfServiceStorageStatusDTO): {
+function evaluateSwitchBackToSystem(
+  storage: SelfServiceStorageStatusDTO,
+  byoTrackedBytes = 0
+): {
   canSwitchBackToSystem: boolean;
   switchBackBlockedReason: string | null;
 } {
@@ -206,10 +291,12 @@ function evaluateSwitchBackToSystem(storage: SelfServiceStorageStatusDTO): {
     return { canSwitchBackToSystem: false, switchBackBlockedReason: null };
   }
 
+  const effectiveIncomingBytes = Math.max(storage.usedBytes, byoTrackedBytes);
+
   if (
-    storage.usedBytes > 0 &&
+    effectiveIncomingBytes > 0 &&
     storage.quotaBytes !== null &&
-    storage.usedBytes > storage.quotaBytes
+    effectiveIncomingBytes > storage.quotaBytes
   ) {
     return {
       canSwitchBackToSystem: false,
@@ -223,11 +310,148 @@ function evaluateSwitchBackToSystem(storage: SelfServiceStorageStatusDTO): {
   return { canSwitchBackToSystem: true, switchBackBlockedReason: null };
 }
 
+/**
+ * Erstellt die vollständige Multi-Pool-Übersicht für einen Scope:
+ * - Übergeordneter (geerbter) Eltern-Pool (falls `storageMode === 'inherit_parent'`)
+ * - System-Standard-Pool (bzw. aktiver System-Node)
+ * - Alle eigenen BYO-Pools (`space:<id>` / `user:<uuid>`)
+ * Jeweils angereichert um die tatsächliche Objekt- & Byte-Verteilung aus `storage_object_locations`.
+ */
+export async function buildScopePoolsSummary(params: {
+  ownerScope: StorageOwnerScope;
+  activeNodeId: string;
+  storageMode?: SpaceStorageMode;
+  inheritedPoolSpaceId?: string | null;
+  inheritedPoolSpaceName?: string | null;
+  allNodes: readonly StorageDriverNodeDescriptor[];
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+}): Promise<ScopePoolSummaryDTO[]> {
+  const {
+    ownerScope,
+    activeNodeId,
+    storageMode,
+    inheritedPoolSpaceId,
+    inheritedPoolSpaceName,
+    allNodes,
+    db,
+    router,
+  } = params;
+
+  const statsByNode = await summarizeLocationsByNode(db, ownerScope);
+  const pools: ScopePoolSummaryDTO[] = [];
+  const seenQualifiedIds = new Set<string>();
+
+  // Aktiven Standard-System-Node auflösen
+  let resolvedDefaultSystem: StorageDriverNodeDescriptor | undefined;
+  try {
+    const resolved = await router.resolveDriverAndNode('default');
+    resolvedDefaultSystem = allNodes.find((n) => n.qualifiedNodeId === resolved.qualifiedNodeId);
+  } catch {
+    resolvedDefaultSystem = allNodes.find(
+      (n) => (!n.ownerScope || n.ownerScope === 'system') && n.status === 'ACTIVE'
+    );
+  }
+
+  const normalizedActiveNodeId =
+    activeNodeId === 'default' && resolvedDefaultSystem
+      ? resolvedDefaultSystem.qualifiedNodeId
+      : activeNodeId;
+
+  // 1) Übergeordneter (geerbter) Pool oder System-Pool
+  const systemNodes = allNodes.filter((n) => !n.ownerScope || n.ownerScope === 'system');
+  const activeSystemDescriptor =
+    systemNodes.find((n) => n.qualifiedNodeId === normalizedActiveNodeId) ?? resolvedDefaultSystem;
+
+  if (activeSystemDescriptor) {
+    const isInherited = storageMode === 'inherit_parent' && Boolean(inheritedPoolSpaceId);
+    const stat = statsByNode.get(activeSystemDescriptor.qualifiedNodeId) ?? {
+      objectsCount: 0,
+      trackedBytes: 0,
+    };
+    seenQualifiedIds.add(activeSystemDescriptor.qualifiedNodeId);
+    pools.push({
+      poolId: isInherited ? `inherited:${activeSystemDescriptor.qualifiedNodeId}` : `system:${activeSystemDescriptor.qualifiedNodeId}`,
+      poolKind: isInherited ? 'inherited' : 'system',
+      qualifiedNodeId: activeSystemDescriptor.qualifiedNodeId,
+      driverId: activeSystemDescriptor.driverId,
+      nodeId: activeSystemDescriptor.nodeId,
+      label: isInherited
+        ? `${activeSystemDescriptor.label} (${inheritedPoolSpaceName ? `Pool von ${inheritedPoolSpaceName}` : 'Übergeordneter Pool'})`
+        : activeSystemDescriptor.label,
+      status: activeSystemDescriptor.status,
+      ownerScope: 'system',
+      isDefaultUploadTarget:
+        activeNodeId === 'default' || normalizedActiveNodeId === activeSystemDescriptor.qualifiedNodeId,
+      inheritedFromSpaceId: isInherited ? inheritedPoolSpaceId : null,
+      inheritedFromSpaceName: isInherited ? inheritedPoolSpaceName : null,
+      endpoint: activeSystemDescriptor.endpoint,
+      region: activeSystemDescriptor.region,
+      bucket: activeSystemDescriptor.bucket,
+      objectsCount: stat.objectsCount,
+      trackedBytes: stat.trackedBytes,
+    });
+  }
+
+  // Weitere System-Nodes, auf denen dieser Scope eventuell noch Objekte liegen hat
+  for (const sysNode of systemNodes) {
+    if (seenQualifiedIds.has(sysNode.qualifiedNodeId)) continue;
+    const stat = statsByNode.get(sysNode.qualifiedNodeId);
+    if (!stat || stat.objectsCount === 0) continue;
+    seenQualifiedIds.add(sysNode.qualifiedNodeId);
+    pools.push({
+      poolId: `system:${sysNode.qualifiedNodeId}`,
+      poolKind: 'system',
+      qualifiedNodeId: sysNode.qualifiedNodeId,
+      driverId: sysNode.driverId,
+      nodeId: sysNode.nodeId,
+      label: sysNode.label,
+      status: sysNode.status,
+      ownerScope: 'system',
+      isDefaultUploadTarget: normalizedActiveNodeId === sysNode.qualifiedNodeId,
+      endpoint: sysNode.endpoint,
+      region: sysNode.region,
+      bucket: sysNode.bucket,
+      objectsCount: stat.objectsCount,
+      trackedBytes: stat.trackedBytes,
+    });
+  }
+
+  // 2) Alle eigenen BYO-Pools dieses Scopes
+  const ownNodes = allNodes.filter((n) => n.ownerScope === ownerScope);
+  for (const ownNode of ownNodes) {
+    const stat = statsByNode.get(ownNode.qualifiedNodeId) ?? {
+      objectsCount: 0,
+      trackedBytes: 0,
+    };
+    seenQualifiedIds.add(ownNode.qualifiedNodeId);
+    pools.push({
+      poolId: `byo:${ownNode.qualifiedNodeId}`,
+      poolKind: 'byo',
+      qualifiedNodeId: ownNode.qualifiedNodeId,
+      driverId: ownNode.driverId,
+      nodeId: ownNode.nodeId,
+      label: ownNode.label,
+      status: ownNode.status,
+      ownerScope,
+      isDefaultUploadTarget: normalizedActiveNodeId === ownNode.qualifiedNodeId,
+      endpoint: ownNode.endpoint,
+      region: ownNode.region,
+      bucket: ownNode.bucket,
+      objectsCount: stat.objectsCount,
+      trackedBytes: stat.trackedBytes,
+    });
+  }
+
+  return pools;
+}
+
 export async function buildSelfServiceOverview(params: {
   scope: ResolvedSelfServiceContext;
+  db: PluginDbScope;
   router: StorageDriverRouter;
 }): Promise<SelfServiceOverviewDTO> {
-  const { scope, router } = params;
+  const { scope, db, router } = params;
 
   const [ownRawStatus, allNodes] = await Promise.all([
     scope.selfServiceStorage.getOwnStorageStatus(),
@@ -253,18 +477,119 @@ export async function buildSelfServiceOverview(params: {
     }
   }
 
-  const storage = toSelfServiceStatusDTO(ownRawStatus, ownNodes, allNodes);
-  const switchBack = evaluateSwitchBackToSystem(storage);
+  const storage = toSelfServiceStatusDTO(ownRawStatus, ownNodes, allNodes, scope);
+  const pools = await buildScopePoolsSummary({
+    ownerScope: scope.ownerScope,
+    activeNodeId: storage.nodeId,
+    storageMode: scope.storageMode,
+    inheritedPoolSpaceId: storage.inheritedPoolSpaceId,
+    inheritedPoolSpaceName: storage.inheritedPoolSpaceName,
+    allNodes,
+    db,
+    router,
+  });
+
+  const activePoolTrackedBytes =
+    pools.find((p) => p.isDefaultUploadTarget && p.poolKind === 'byo')?.trackedBytes ?? 0;
+  const switchBack = evaluateSwitchBackToSystem(storage, activePoolTrackedBytes);
 
   return {
     scopeType: scope.scopeType,
     ownerScope: scope.ownerScope,
+    ...(scope.spaceStatus ? { spaceStatus: scope.spaceStatus } : {}),
+    isReadOnly: scope.isReadOnly,
+    lockInfo: scope.lockInfo,
     storage,
+    pools,
     ownNodes,
     selfServiceDrivers,
     canSwitchBackToSystem: switchBack.canSwitchBackToSystem,
     switchBackBlockedReason: switchBack.switchBackBlockedReason,
   };
+}
+
+export async function listSelfServiceLocations(params: {
+  scope: ResolvedSelfServiceContext;
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+  qualifiedNodeId?: string;
+  pluginId?: string;
+  entityUri?: string;
+  prefix?: string;
+  search?: string;
+  limit?: number;
+}): Promise<LocationsListResponseDTO> {
+  const { scope, db, router } = params;
+  const [ownRawStatus, allNodes] = await Promise.all([
+    scope.selfServiceStorage.getOwnStorageStatus(),
+    router.listAllNodes(),
+  ]);
+  const labelMap = new Map(allNodes.map((n) => [n.qualifiedNodeId, n.label]));
+
+  const [locations, pools] = await Promise.all([
+    listObjectLocations(
+      db,
+      {
+        ownerScope: scope.ownerScope,
+        qualifiedNodeId: params.qualifiedNodeId,
+        pluginId: params.pluginId,
+        entityUri: params.entityUri,
+        prefix: params.prefix,
+        search: params.search,
+        limit: params.limit,
+      },
+      labelMap
+    ),
+    buildScopePoolsSummary({
+      ownerScope: scope.ownerScope,
+      activeNodeId: ownRawStatus?.nodeId ?? 'default',
+      storageMode: scope.storageMode,
+      inheritedPoolSpaceId: ownRawStatus?.geerbterPoolSpaceId ?? scope.inheritedPoolSpaceId,
+      inheritedPoolSpaceName: scope.inheritedPoolSpaceName,
+      allNodes,
+      db,
+      router,
+    }),
+  ]);
+
+  const totalBytes = locations.reduce((acc, item) => acc + item.sizeBytes, 0);
+
+  return {
+    ownerScope: scope.ownerScope,
+    locations,
+    pools,
+    totalObjects: locations.length,
+    totalBytes,
+  };
+}
+
+export async function migrateSelfServiceObjects(params: {
+  scope: ResolvedSelfServiceContext;
+  objectKeys?: string[];
+  prefix?: string;
+  entityUri?: string;
+  targetNodeId: unknown;
+  cleanupDelayMinutes: number;
+  db: PluginDbScope;
+  router: StorageDriverRouter;
+  coreAdmin?: PluginCoreAdminScope;
+}): Promise<MigrateScopeObjectsResult> {
+  assertSelfServiceWritable(params.scope);
+  const targetQualifiedNodeId = validateQualifiedNodeId(params.targetNodeId);
+
+  return migrateScopeObjects({
+    scopeType: params.scope.scopeType,
+    targetId: params.scope.targetId,
+    objectKeys: params.objectKeys,
+    prefix: params.prefix,
+    entityUri: params.entityUri,
+    targetQualifiedNodeId,
+    cleanupDelayMinutes: params.cleanupDelayMinutes,
+    db: params.db,
+    router: params.router,
+    coreAdmin: params.coreAdmin,
+    selfServiceStorage: params.scope.selfServiceStorage,
+  });
 }
 
 export async function testSelfServiceNodeConfig(params: {
@@ -312,6 +637,7 @@ export async function upsertSelfServiceNode(params: {
   config: Record<string, unknown>;
   router: StorageDriverRouter;
 }): Promise<StorageDriverNodeDescriptor> {
+  assertSelfServiceWritable(params.scope);
   const { scope, config, router } = params;
   const { driverId, driver } = requireSelfServiceDriver(router, params.driverId);
 
@@ -355,13 +681,13 @@ export async function upsertSelfServiceNode(params: {
     const statusCode =
       err instanceof StorageValidationError
         ? err.statusCode
-        : err && typeof err === 'object' && 'statusCode' in err && typeof (err as { statusCode?: unknown }).statusCode === 'number'
+        : err &&
+            typeof err === 'object' &&
+            'statusCode' in err &&
+            typeof (err as { statusCode?: unknown }).statusCode === 'number'
           ? (err as { statusCode: number }).statusCode
           : 400;
-    const code =
-      err instanceof StorageValidationError
-        ? err.code
-        : 'BYO_NODE_UPSERT_FAILED';
+    const code = err instanceof StorageValidationError ? err.code : 'BYO_NODE_UPSERT_FAILED';
     throw new StorageValidationError(redactSecretsInText(rawMsg, secrets), code, statusCode);
   }
 }
@@ -369,9 +695,11 @@ export async function upsertSelfServiceNode(params: {
 export async function deleteSelfServiceNode(params: {
   scope: ResolvedSelfServiceContext;
   qualifiedNodeId: unknown;
+  db: PluginDbScope;
   router: StorageDriverRouter;
 }): Promise<{ deleted: true; qualifiedNodeId: string }> {
-  const { scope, router } = params;
+  assertSelfServiceWritable(params.scope);
+  const { scope, db, router } = params;
   const qualified = validateQualifiedNodeId(params.qualifiedNodeId);
   const parsed = parseQualifiedNodeId(qualified);
 
@@ -392,9 +720,10 @@ export async function deleteSelfServiceNode(params: {
     );
   }
 
-  const [driverNodes, ownStatus] = await Promise.all([
+  const [driverNodes, ownStatus, statsByNode] = await Promise.all([
     driver.listNodes(),
     scope.selfServiceStorage.getOwnStorageStatus(),
+    summarizeLocationsByNode(db, scope.ownerScope),
   ]);
 
   const targetNode = driverNodes.find(
@@ -417,8 +746,17 @@ export async function deleteSelfServiceNode(params: {
 
   if (ownStatus?.nodeId === targetNode.qualifiedNodeId) {
     throw new StorageValidationError(
-      'Der aktuell aktive Speicher-Node kann nicht gelöscht werden. Wechsle zuerst auf einen anderen Node oder auf den System-Speicher.',
+      'Der aktuell als Standard-Upload-Ziel aktive Speicher-Node kann nicht gelöscht werden. Wechsle zuerst auf einen anderen Pool.',
       'NODE_IN_USE',
+      409
+    );
+  }
+
+  const trackedOnNode = statsByNode.get(targetNode.qualifiedNodeId);
+  if (trackedOnNode && trackedOnNode.objectsCount > 0) {
+    throw new StorageValidationError(
+      `Auf diesem Pool liegen noch ${trackedOnNode.objectsCount} gespeicherte Objekte. Bitte migriere diese zuerst auf einen anderen Pool.`,
+      'NODE_HAS_OBJECTS',
       409
     );
   }
@@ -441,22 +779,25 @@ export async function activateSelfServiceNode(params: {
   router: StorageDriverRouter;
   coreAdmin?: PluginCoreAdminScope;
 }): Promise<SelfServiceActivateResultDTO> {
+  assertSelfServiceWritable(params.scope);
   const { scope, migrateExisting, cleanupDelayMinutes, isSysadmin, db, router, coreAdmin } = params;
   const validatedTarget = validateQualifiedNodeId(params.targetQualifiedNodeId);
   const isSwitchToSystem = validatedTarget.toLowerCase() === 'default';
 
-  const [allNodes, currentRaw] = await Promise.all([
+  const [allNodes, currentRaw, statsByNode] = await Promise.all([
     router.listAllNodes(),
     scope.selfServiceStorage.getOwnStorageStatus(),
+    summarizeLocationsByNode(db, scope.ownerScope),
   ]);
   const ownNodes = allNodes.filter((n) => n.ownerScope === scope.ownerScope);
-  const currentStatus = toSelfServiceStatusDTO(currentRaw, ownNodes, allNodes);
+  const currentStatus = toSelfServiceStatusDTO(currentRaw, ownNodes, allNodes, scope);
 
   let assignNodeArg = 'default';
   let migrationTargetId = 'default';
 
   if (isSwitchToSystem) {
-    const switchCheck = evaluateSwitchBackToSystem(currentStatus);
+    const activeByoBytes = statsByNode.get(currentStatus.nodeId)?.trackedBytes ?? 0;
+    const switchCheck = evaluateSwitchBackToSystem(currentStatus, activeByoBytes);
     if (currentStatus.istByoNode && !switchCheck.canSwitchBackToSystem) {
       throw new StorageValidationError(
         switchCheck.switchBackBlockedReason ??
@@ -495,7 +836,7 @@ export async function activateSelfServiceNode(params: {
   }
 
   let migrationResult = null;
-  let updatedRaw: BenutzerSpeicherStatus | ClubSpeicherStatus | null = null;
+  let updatedRaw: SpeicherStatus | null = null;
 
   if (migrateExisting) {
     migrationResult = await migrateScopeBetweenNodes({
@@ -515,7 +856,7 @@ export async function activateSelfServiceNode(params: {
     updatedRaw = await scope.selfServiceStorage.assignOwnNode(assignNodeArg);
   }
 
-  const finalStatus = toSelfServiceStatusDTO(updatedRaw, ownNodes, allNodes);
+  const finalStatus = toSelfServiceStatusDTO(updatedRaw, ownNodes, allNodes, scope);
 
   return {
     ownerScope: scope.ownerScope,

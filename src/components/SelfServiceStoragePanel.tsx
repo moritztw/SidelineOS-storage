@@ -1,15 +1,19 @@
 import type {
+  SpaceKontext,
   StorageDriverConfigField,
   UnterstuetzteSprache,
 } from '@sidelineos/plugin-sdk';
 import {
   AlertTriangle,
+  Archive,
   ArrowRightLeft,
   Check,
   Database,
   Eye,
   EyeOff,
   HardDrive,
+  Layers,
+  Lock,
   Play,
   RefreshCw,
   Server,
@@ -18,24 +22,34 @@ import {
   Users,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { formatBytes, getWoerterbuch } from '../i18n/woerterbuch';
+import {
+  formatBytes,
+  formatDateTime,
+  formatPoolKind,
+  formatSpaceKind,
+  getWoerterbuch,
+} from '../i18n/woerterbuch';
 import { StorageApiError, type StorageApiClient } from '../services/apiClient';
 import { BYTES_PER_GIB, BYTES_PER_MIB } from '../services/validation';
 import type {
+  ChildSpaceStorageOverviewDTO,
+  ObjectLocationDTO,
+  ScopePoolSummaryDTO,
   SelfServiceDriverDTO,
   SelfServiceOverviewDTO,
   SelfServiceTestResultDTO,
-  TeamStorageOverviewDTO,
 } from '../types/storage';
+import { ScopeLocationsExplorer } from './ScopeLocationsExplorer';
 
 export interface SelfServiceStoragePanelProps {
-  scopeMode: 'account' | 'club';
+  scopeMode: 'account' | 'space';
+  space: SpaceKontext | null;
   api: StorageApiClient;
   locale: UnterstuetzteSprache;
   onContextRefresh?: () => Promise<void>;
 }
 
-type TeamQuotaMode = 'pool' | 'disabled' | 'limited';
+type ChildQuotaMode = 'pool' | 'disabled' | 'limited';
 type QuotaUnit = 'MB' | 'GB';
 
 function buildInitialConfig(fields: readonly StorageDriverConfigField[]): Record<string, unknown> {
@@ -46,7 +60,7 @@ function buildInitialConfig(fields: readonly StorageDriverConfigField[]): Record
   return initial;
 }
 
-function formatTeamAmount(bytes: number, unit: QuotaUnit): string {
+function formatQuotaAmount(bytes: number, unit: QuotaUnit): string {
   const divisor = unit === 'GB' ? BYTES_PER_GIB : BYTES_PER_MIB;
   const val = bytes / divisor;
   return Number.isInteger(val) ? String(val) : String(Number(val.toFixed(2)));
@@ -54,6 +68,7 @@ function formatTeamAmount(bytes: number, unit: QuotaUnit): string {
 
 export function SelfServiceStoragePanel({
   scopeMode,
+  space,
   api,
   locale,
   onContextRefresh,
@@ -61,8 +76,9 @@ export function SelfServiceStoragePanel({
   const t = getWoerterbuch(locale);
 
   const [overview, setOverview] = useState<SelfServiceOverviewDTO | null>(null);
-  const [teams, setTeams] = useState<TeamStorageOverviewDTO[]>([]);
-  const [teamsSupported, setTeamsSupported] = useState(true);
+  const [locations, setLocations] = useState<ObjectLocationDTO[]>([]);
+  const [childSpaces, setChildSpaces] = useState<ChildSpaceStorageOverviewDTO[]>([]);
+  const [childSpacesSupported, setChildSpacesSupported] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -78,34 +94,38 @@ export function SelfServiceStoragePanel({
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<SelfServiceTestResultDTO | null>(null);
-  const [activateAfterSave, setActivateAfterSave] = useState(true);
+  const [activateAfterSave, setActivateAfterSave] = useState(false);
   const [migrateOnActivate, setMigrateOnActivate] = useState(false);
   const [savingNode, setSavingNode] = useState(false);
 
-  // Team-Unterkontingent Inline-Editor (nur im Club-Scope)
-  const [editingTeamId, setEditingTeamId] = useState<string | null>(null);
-  const [teamQuotaMode, setTeamQuotaMode] = useState<TeamQuotaMode>('pool');
-  const [teamQuotaUnit, setTeamQuotaUnit] = useState<QuotaUnit>('GB');
-  const [teamQuotaExactBytes, setTeamQuotaExactBytes] = useState<number>(5 * BYTES_PER_GIB);
-  const [teamQuotaInput, setTeamQuotaInput] = useState<string>('5');
-  const [teamSoftLimit, setTeamSoftLimit] = useState<string>('90');
-  const [savingTeamQuota, setSavingTeamQuota] = useState(false);
+  // Kind-Space-Unterkontingent Inline-Editor (nur im Space-Scope)
+  const [editingChildId, setEditingChildId] = useState<string | null>(null);
+  const [childQuotaMode, setChildQuotaMode] = useState<ChildQuotaMode>('pool');
+  const [childQuotaUnit, setChildQuotaUnit] = useState<QuotaUnit>('GB');
+  const [childQuotaExactBytes, setChildQuotaExactBytes] = useState<number>(5 * BYTES_PER_GIB);
+  const [childQuotaInput, setChildQuotaInput] = useState<string>('5');
+  const [childSoftLimit, setChildSoftLimit] = useState<string>('90');
+  const [savingChildQuota, setSavingChildQuota] = useState(false);
 
   const loadAll = useCallback(async () => {
     setError(null);
     try {
-      const overviewRes = await api.getSelfServiceOverview();
+      const [overviewRes, locationsRes] = await Promise.all([
+        api.getSelfServiceOverview(),
+        api.listSelfServiceLocations({ limit: 500 }).catch(() => null),
+      ]);
       setOverview(overviewRes);
+      setLocations(locationsRes?.locations ?? []);
 
-      if (scopeMode === 'club') {
+      if (scopeMode === 'space') {
         try {
-          const teamList = await api.listSelfServiceTeams();
-          setTeams(teamList);
-          setTeamsSupported(true);
+          const childRes = await api.listSelfServiceChildSpaces();
+          setChildSpaces(childRes.childSpaces);
+          setChildSpacesSupported(childRes.supported);
         } catch (err) {
           if (err instanceof StorageApiError && err.status === 501) {
-            setTeamsSupported(false);
-            setTeams([]);
+            setChildSpacesSupported(false);
+            setChildSpaces([]);
           } else {
             throw err;
           }
@@ -145,6 +165,11 @@ export function SelfServiceStoragePanel({
       return hasAllKeys ? prev : buildInitialConfig(selectedDriver.configSchema);
     });
   }, [selectedDriver, selectedDriverId]);
+
+  const effectiveSpaceStatus = overview?.spaceStatus ?? space?.status ?? 'ACTIVE';
+  const isArchived = scopeMode === 'space' && effectiveSpaceStatus === 'ARCHIVED';
+  const isLocked = scopeMode === 'space' && effectiveSpaceStatus === 'LOCKED';
+  const isReadOnly = Boolean(overview?.isReadOnly) || isArchived || isLocked;
 
   const handleDriverSelect = (nextDriverId: string) => {
     setSelectedDriverId(nextDriverId);
@@ -205,10 +230,10 @@ export function SelfServiceStoragePanel({
 
     setTesting(true);
     try {
-      const res = await api.testSelfServiceNode({
-        driverId: selectedDriver.driverId,
-        config: buildPayloadConfig(selectedDriver),
-      });
+      const res = await api.testSelfServiceNodeConfig(
+        selectedDriver.driverId,
+        buildPayloadConfig(selectedDriver)
+      );
       setTestResult(res);
     } catch (err) {
       setTestResult({
@@ -222,7 +247,7 @@ export function SelfServiceStoragePanel({
 
   const handleSaveNode = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!selectedDriver) return;
+    if (!selectedDriver || isReadOnly) return;
 
     setError(null);
     setFeedback(null);
@@ -245,7 +270,7 @@ export function SelfServiceStoragePanel({
 
     setSavingNode(true);
     try {
-      const created = await api.upsertSelfServiceNode({
+      const created = await api.createSelfServiceNode({
         driverId: selectedDriver.driverId,
         label: trimmedLabel,
         config: buildPayloadConfig(selectedDriver),
@@ -256,7 +281,7 @@ export function SelfServiceStoragePanel({
       if (activateAfterSave) {
         const shouldMigrate = migrateOnActivate && (overview?.storage.usedBytes ?? 0) > 0;
         const activation = await api.activateSelfServiceNode({
-          targetQualifiedNodeId: created.node.qualifiedNodeId,
+          targetNodeId: created.node.qualifiedNodeId,
           migrateExisting: shouldMigrate,
         });
         successMessage = activation.migrated
@@ -264,7 +289,6 @@ export function SelfServiceStoragePanel({
           : t.selfServiceNodeActivated;
       }
 
-      // Sensible Felder direkt nach dem Speichern aus dem lokalen State leeren
       setNodeLabel('');
       setConfigValues(buildInitialConfig(selectedDriver.configSchema));
       setRevealedSecrets({});
@@ -281,13 +305,14 @@ export function SelfServiceStoragePanel({
     }
   };
 
-  const handleActivateNode = async (targetQualifiedNodeId: string, migrateExisting: boolean) => {
-    setBusyActionKey(`${targetQualifiedNodeId}:${migrateExisting ? 'migrate' : 'switch'}`);
+  const handleActivateNode = async (targetNodeId: string, migrateExisting: boolean) => {
+    if (isReadOnly) return;
+    setBusyActionKey(`${targetNodeId}:${migrateExisting ? 'migrate' : 'switch'}`);
     setError(null);
     setFeedback(null);
     try {
       const res = await api.activateSelfServiceNode({
-        targetQualifiedNodeId,
+        targetNodeId,
         migrateExisting,
       });
       setFeedback(res.migrated ? t.selfServiceNodeMigrated : t.selfServiceNodeActivated);
@@ -300,13 +325,14 @@ export function SelfServiceStoragePanel({
     }
   };
 
-  const handleDeleteNode = async (qualifiedNodeId: string) => {
+  const handleDeleteNode = async (driverId: string, nodeId: string, qualifiedNodeId: string) => {
+    if (isReadOnly) return;
     setBusyActionKey(`delete:${qualifiedNodeId}`);
     setConfirmDeleteNodeId(null);
     setError(null);
     setFeedback(null);
     try {
-      await api.deleteSelfServiceNode(qualifiedNodeId);
+      await api.deleteSelfServiceNode(driverId, nodeId);
       setFeedback(t.selfServiceNodeDeleted);
       await loadAll();
       if (onContextRefresh) await onContextRefresh();
@@ -317,49 +343,50 @@ export function SelfServiceStoragePanel({
     }
   };
 
-  // ---- Team-Unterkontingent-Editor ----
-  const startEditingTeam = (team: TeamStorageOverviewDTO) => {
-    setEditingTeamId(team.teamId);
-    setTeamSoftLimit(String(team.softLimitPercent || 90));
-    if (team.quotaBytes === null) {
-      setTeamQuotaMode('pool');
-      setTeamQuotaUnit('GB');
-      setTeamQuotaExactBytes(5 * BYTES_PER_GIB);
-      setTeamQuotaInput('5');
-    } else if (team.quotaBytes === 0) {
-      setTeamQuotaMode('disabled');
-      setTeamQuotaUnit('MB');
-      setTeamQuotaExactBytes(500 * BYTES_PER_MIB);
-      setTeamQuotaInput('500');
+  // ---- Kind-Space Unterkontingent-Editor ----
+  const startEditingChildSpace = (child: ChildSpaceStorageOverviewDTO) => {
+    setEditingChildId(child.spaceId);
+    setChildSoftLimit(String(child.softLimitPercent || 90));
+    if (child.quotaBytes === null) {
+      setChildQuotaMode('pool');
+      setChildQuotaUnit('GB');
+      setChildQuotaExactBytes(5 * BYTES_PER_GIB);
+      setChildQuotaInput('5');
+    } else if (child.quotaBytes === 0) {
+      setChildQuotaMode('disabled');
+      setChildQuotaUnit('MB');
+      setChildQuotaExactBytes(500 * BYTES_PER_MIB);
+      setChildQuotaInput('500');
     } else {
-      const nextUnit: QuotaUnit = team.quotaBytes >= BYTES_PER_GIB ? 'GB' : 'MB';
-      setTeamQuotaMode('limited');
-      setTeamQuotaUnit(nextUnit);
-      setTeamQuotaExactBytes(team.quotaBytes);
-      setTeamQuotaInput(formatTeamAmount(team.quotaBytes, nextUnit));
+      const nextUnit: QuotaUnit = child.quotaBytes >= BYTES_PER_GIB ? 'GB' : 'MB';
+      setChildQuotaMode('limited');
+      setChildQuotaUnit(nextUnit);
+      setChildQuotaExactBytes(child.quotaBytes);
+      setChildQuotaInput(formatQuotaAmount(child.quotaBytes, nextUnit));
     }
   };
 
-  const handleTeamUnitChange = (nextUnit: QuotaUnit) => {
-    if (nextUnit === teamQuotaUnit) return;
-    setTeamQuotaUnit(nextUnit);
-    setTeamQuotaInput(formatTeamAmount(teamQuotaExactBytes, nextUnit));
+  const handleChildUnitChange = (nextUnit: QuotaUnit) => {
+    if (nextUnit === childQuotaUnit) return;
+    setChildQuotaUnit(nextUnit);
+    setChildQuotaInput(formatQuotaAmount(childQuotaExactBytes, nextUnit));
   };
 
-  const handleTeamAmountChange = (raw: string) => {
-    setTeamQuotaInput(raw);
+  const handleChildAmountChange = (raw: string) => {
+    setChildQuotaInput(raw);
     const parsed = Number(raw.replace(',', '.').trim());
     if (Number.isFinite(parsed) && parsed > 0) {
-      const mult = teamQuotaUnit === 'GB' ? BYTES_PER_GIB : BYTES_PER_MIB;
-      setTeamQuotaExactBytes(Math.round(parsed * mult));
+      const mult = childQuotaUnit === 'GB' ? BYTES_PER_GIB : BYTES_PER_MIB;
+      setChildQuotaExactBytes(Math.round(parsed * mult));
     }
   };
 
-  const handleSaveTeamQuota = async (teamId: string) => {
+  const handleSaveChildQuota = async (childSpaceId: string) => {
+    if (isReadOnly) return;
     setError(null);
     setFeedback(null);
 
-    const parsedSoft = Number(teamSoftLimit);
+    const parsedSoft = Number(childSoftLimit);
     if (!Number.isInteger(parsedSoft) || parsedSoft < 50 || parsedSoft > 99) {
       setError(
         locale === 'en'
@@ -369,40 +396,43 @@ export function SelfServiceStoragePanel({
       return;
     }
 
-    if (teamQuotaMode === 'limited' && teamQuotaExactBytes < BYTES_PER_MIB) {
+    if (childQuotaMode === 'limited' && childQuotaExactBytes < BYTES_PER_MIB) {
       setError(
         locale === 'en'
-          ? 'Team sub-quota must be at least 1 MB.'
-          : 'Das Team-Unterkontingent muss mindestens 1 MB betragen.'
+          ? 'Sub-quota must be at least 1 MB.'
+          : 'Das Unterkontingent muss mindestens 1 MB betragen.'
       );
       return;
     }
 
-    setSavingTeamQuota(true);
+    setSavingChildQuota(true);
     try {
-      await api.setSelfServiceTeamQuota(teamId, {
+      await api.setSelfServiceChildSpaceQuota(childSpaceId, {
         quotaBytes:
-          teamQuotaMode === 'pool'
+          childQuotaMode === 'pool'
             ? null
-            : teamQuotaMode === 'disabled'
+            : childQuotaMode === 'disabled'
               ? 0
-              : teamQuotaExactBytes,
+              : childQuotaExactBytes,
         softLimitPercent: parsedSoft,
       });
-      setEditingTeamId(null);
-      setFeedback(t.clubTeamsQuotaSaved);
+      setEditingChildId(null);
+      setFeedback(t.childSpacesQuotaSaved);
       await loadAll();
       if (onContextRefresh) await onContextRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Team-Limit konnte nicht gespeichert werden.');
+      setError(err instanceof Error ? err.message : 'Unterkontingent konnte nicht gespeichert werden.');
     } finally {
-      setSavingTeamQuota(false);
+      setSavingChildQuota(false);
     }
   };
 
   const storage = overview?.storage ?? null;
-  const ownNodes = overview?.ownNodes ?? [];
-  const hasUsedData = (storage?.usedBytes ?? 0) > 0;
+  const pools: ScopePoolSummaryDTO[] = overview?.pools ?? [];
+  const hasUsedData = (storage?.usedBytes ?? 0) > 0 || locations.length > 0;
+  const isInheritedSpace =
+    scopeMode === 'space' && storage?.storageMode === 'inherit_parent';
+
   const hasFiniteSystemQuota =
     storage !== null &&
     typeof storage.quotaBytes === 'number' &&
@@ -422,8 +452,18 @@ export function SelfServiceStoragePanel({
       ? 'bg-sl-accent'
       : 'bg-sl-success';
 
-  const title = scopeMode === 'club' ? t.selfServiceClubTitle : t.selfServiceAccountTitle;
-  const subtitle = scopeMode === 'club' ? t.selfServiceClubSubtitle : t.selfServiceAccountSubtitle;
+  const title =
+    scopeMode === 'space'
+      ? space?.name
+        ? `${t.selfServiceSpaceTitle} · ${space.name}`
+        : t.selfServiceSpaceTitle
+      : t.selfServiceAccountTitle;
+  const subtitle =
+    scopeMode === 'space' ? t.selfServiceSpaceSubtitle : t.selfServiceAccountSubtitle;
+  const scopeLabel =
+    scopeMode === 'space'
+      ? space?.name ?? overview?.ownerScope ?? 'Space'
+      : overview?.ownerScope ?? 'Account';
 
   return (
     <div className="space-y-6">
@@ -446,6 +486,47 @@ export function SelfServiceStoragePanel({
           <span>{t.refresh}</span>
         </button>
       </div>
+
+      {/* Space Lifecycle Banners (ARCHIVED / LOCKED) */}
+      {isArchived && (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-sl-lg border border-sl-border-strong bg-sl-elevated px-5 py-4"
+        >
+          <Archive className="mt-0.5 h-5 w-5 shrink-0 text-sl-warning-text" />
+          <div className="space-y-1">
+            <div className="text-sm font-semibold text-sl-heading">{t.spaceArchivedBannerTitle}</div>
+            <p className="text-xs leading-relaxed text-sl-muted">{t.spaceArchivedBannerBody}</p>
+          </div>
+        </div>
+      )}
+
+      {isLocked && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-sl-lg border border-sl-warning-text/60 bg-sl-elevated px-5 py-4"
+        >
+          <Lock className="mt-0.5 h-5 w-5 shrink-0 text-sl-warning-text" />
+          <div className="space-y-1">
+            <div className="text-sm font-semibold text-sl-heading">{t.spaceLockedBannerTitle}</div>
+            <p className="text-xs leading-relaxed text-sl-muted">{t.spaceLockedBannerBody}</p>
+            {overview?.lockInfo && (
+              <div className="font-mono text-[11px] text-sl-subtle">
+                {overview.lockInfo.ownerNode && (
+                  <span>Node: {overview.lockInfo.ownerNode}</span>
+                )}
+                {overview.lockInfo.expiresAt && (
+                  <span>
+                    {overview.lockInfo.ownerNode ? ' · ' : ''}
+                    {locale === 'en' ? 'Expires' : 'Läuft ab'}:{' '}
+                    {formatDateTime(overview.lockInfo.expiresAt, locale)}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Feedback / Error */}
       {error && (
@@ -481,17 +562,26 @@ export function SelfServiceStoragePanel({
                 <div className="mt-1.5 flex items-center gap-2 text-sm font-semibold text-sl-heading">
                   <HardDrive className="h-4 w-4 shrink-0 text-sl-accent" />
                   <span>
-                    {storage.istByoNode ? t.selfServiceModeByo : t.selfServiceModeSystem}
+                    {storage.istByoNode
+                      ? t.selfServiceModeByo
+                      : isInheritedSpace
+                        ? t.selfServiceModeInherited
+                        : t.selfServiceModeSystem}
                   </span>
                 </div>
+                {isInheritedSpace && storage.inheritedPoolSpaceName && (
+                  <div className="mt-0.5 text-xs text-sl-muted truncate">
+                    {storage.inheritedPoolSpaceName}
+                  </div>
+                )}
               </div>
 
               <div className="px-6 py-4">
                 <div className="text-xs text-sl-muted">{t.selfServiceActiveNodeLabel}</div>
-                <div className="mt-1.5 text-sm font-semibold text-sl-heading truncate">
+                <div className="mt-1.5 truncate text-sm font-semibold text-sl-heading">
                   {storage.activeNodeLabel ?? storage.nodeId}
                 </div>
-                <div className="mt-0.5 font-mono text-xs text-sl-muted truncate">
+                <div className="mt-0.5 truncate font-mono text-xs text-sl-muted">
                   {storage.nodeId}
                 </div>
               </div>
@@ -529,7 +619,6 @@ export function SelfServiceStoragePanel({
               </div>
             </div>
 
-            {/* Kontext-Hinweis & Rückwechsel zum System-Speicher */}
             <div className="flex flex-wrap items-center justify-between gap-4 border-t border-sl-border px-6 py-4">
               {storage.istByoNode ? (
                 <>
@@ -546,7 +635,7 @@ export function SelfServiceStoragePanel({
                       type="button"
                       onClick={() => void handleActivateNode('default', false)}
                       disabled={
-                        busyActionKey !== null || !overview?.canSwitchBackToSystem
+                        isReadOnly || busyActionKey !== null || !overview?.canSwitchBackToSystem
                       }
                       className="rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3.5 py-2 text-xs font-medium text-sl-heading whitespace-nowrap transition-colors hover:border-sl-accent disabled:opacity-45"
                     >
@@ -559,7 +648,7 @@ export function SelfServiceStoragePanel({
                         type="button"
                         onClick={() => void handleActivateNode('default', true)}
                         disabled={
-                          busyActionKey !== null || !overview?.canSwitchBackToSystem
+                          isReadOnly || busyActionKey !== null || !overview?.canSwitchBackToSystem
                         }
                         className="inline-flex items-center gap-1.5 rounded-sl-md border border-sl-border-strong bg-sl-elevated px-3.5 py-2 text-xs font-medium text-sl-heading whitespace-nowrap transition-colors hover:border-sl-accent disabled:opacity-45"
                       >
@@ -578,11 +667,15 @@ export function SelfServiceStoragePanel({
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>{t.selfServiceSystemDisabledHint}</span>
                 </div>
+              ) : isInheritedSpace ? (
+                <p className="text-xs leading-relaxed text-sl-muted">
+                  {t.selfServiceInheritedHint}
+                </p>
               ) : (
                 <p className="text-xs text-sl-muted">
                   {locale === 'en'
-                    ? 'Active uploads are stored on the central system storage node.'
-                    : 'Aktive Uploads werden im zentralen System-Speicher abgelegt.'}
+                    ? 'Default uploads are stored on the central system storage node. Additional BYO pools can be used in parallel.'
+                    : 'Standard-Uploads werden im zentralen System-Speicher abgelegt. Zusätzliche BYO-Pools können parallel genutzt werden.'}
                 </p>
               )}
             </div>
@@ -590,60 +683,94 @@ export function SelfServiceStoragePanel({
         ) : null}
       </section>
 
-      {/* Section 2: Eigene BYO-Nodes */}
+      {/* Section 2: Multi-Pool Übersicht (Geerbt + System + Alle BYO-Nodes) */}
       <section className="rounded-sl-lg border border-sl-border bg-sl-surface shadow-sl-surface">
         <div className="border-b border-sl-border px-6 py-4">
-          <h2 className="text-base font-semibold text-sl-heading">{t.selfServiceOwnNodesTitle}</h2>
-          <p className="mt-1 text-xs text-sl-muted">{t.selfServiceOwnNodesDesc}</p>
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-sl-accent" />
+            <h2 className="text-base font-semibold text-sl-heading">{t.poolsInventoryTitle}</h2>
+          </div>
+          <p className="mt-1 text-xs text-sl-muted">{t.poolsInventoryDesc}</p>
         </div>
 
-        {ownNodes.length === 0 ? (
-          <div className="px-6 py-6 text-sm text-sl-muted">{t.selfServiceNoOwnNodes}</div>
+        {pools.length === 0 ? (
+          <div className="px-6 py-6 text-sm text-sl-muted">{t.poolsNoEntries}</div>
         ) : (
           <div className="divide-y divide-sl-border">
-            {ownNodes.map((node) => {
-              const isActive = storage?.nodeId === node.qualifiedNodeId;
+            {pools.map((pool) => {
+              const isByo = pool.poolKind === 'byo';
+              const isActive = pool.isDefaultUploadTarget;
               const isBusy = busyActionKey !== null;
+              const kindTone =
+                pool.poolKind === 'byo'
+                  ? 'text-sl-accent'
+                  : pool.poolKind === 'inherited'
+                    ? 'text-sl-muted'
+                    : 'text-sl-primary';
+
               return (
                 <div
-                  key={node.qualifiedNodeId}
+                  key={pool.poolId}
                   className="flex flex-wrap items-center justify-between gap-4 px-6 py-4"
                 >
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <Server className="h-4 w-4 shrink-0 text-sl-muted" />
-                      <span className="text-sm font-semibold text-sl-heading">{node.label}</span>
+                      <span className="text-sm font-semibold text-sl-heading">{pool.label}</span>
+                      <span className="text-xs text-sl-subtle" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className={`text-xs font-medium ${kindTone}`}>
+                        {formatPoolKind(pool.poolKind, locale)}
+                      </span>
+                      {pool.inheritedFromSpaceName && (
+                        <span className="text-xs text-sl-muted">
+                          ({pool.inheritedFromSpaceName})
+                        </span>
+                      )}
                       {isActive && (
                         <span className="text-xs font-medium text-sl-success-text">
-                          · {t.selfServiceActiveBadge}
+                          · {t.poolDefaultUploadTarget}
                         </span>
                       )}
                     </div>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-sl-muted">
-                      <span className="font-mono text-sl-primary">{node.qualifiedNodeId}</span>
-                      {[node.bucket, node.region, node.endpoint].filter(Boolean).length > 0 && (
+                      <span className="font-mono text-sl-primary">{pool.qualifiedNodeId}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums text-sl-heading">
+                        {pool.objectsCount} {t.poolObjectsUnit} ·{' '}
+                        {formatBytes(pool.trackedBytes, locale)}
+                      </span>
+                      {[pool.bucket, pool.region, pool.endpoint].filter(Boolean).length > 0 && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="truncate max-w-md">
-                            {[node.bucket, node.region, node.endpoint].filter(Boolean).join(' · ')}
+                          <span className="max-w-md truncate">
+                            {[pool.bucket, pool.region, pool.endpoint].filter(Boolean).join(' · ')}
                           </span>
                         </>
                       )}
                     </div>
                   </div>
 
+                  {/* Aktionen pro Pool */}
                   <div className="flex flex-wrap items-center gap-2">
-                    {!isActive && (
+                    {!isActive && (isByo || overview?.canSwitchBackToSystem) && (
                       <>
                         <button
                           type="button"
-                          onClick={() => void handleActivateNode(node.qualifiedNodeId, false)}
-                          disabled={isBusy}
+                          onClick={() =>
+                            void handleActivateNode(
+                              isByo ? pool.qualifiedNodeId : 'default',
+                              false
+                            )
+                          }
+                          disabled={isReadOnly || isBusy}
                           className="inline-flex items-center gap-1.5 rounded-sl-md bg-sl-accent px-3 py-1.5 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover disabled:opacity-45"
                         >
                           <Check className="h-3.5 w-3.5" />
                           <span>
-                            {busyActionKey === `${node.qualifiedNodeId}:switch`
+                            {busyActionKey ===
+                            `${isByo ? pool.qualifiedNodeId : 'default'}:switch`
                               ? t.selfServiceSwitching
                               : t.selfServiceActivateAction}
                           </span>
@@ -652,13 +779,19 @@ export function SelfServiceStoragePanel({
                         {hasUsedData && (
                           <button
                             type="button"
-                            onClick={() => void handleActivateNode(node.qualifiedNodeId, true)}
-                            disabled={isBusy}
+                            onClick={() =>
+                              void handleActivateNode(
+                                isByo ? pool.qualifiedNodeId : 'default',
+                                true
+                              )
+                            }
+                            disabled={isReadOnly || isBusy}
                             className="inline-flex items-center gap-1.5 rounded-sl-md border border-sl-border-strong bg-sl-elevated px-3 py-1.5 text-xs font-medium text-sl-heading whitespace-nowrap transition-colors hover:border-sl-accent disabled:opacity-45"
                           >
                             <ArrowRightLeft className="h-3.5 w-3.5" />
                             <span>
-                              {busyActionKey === `${node.qualifiedNodeId}:migrate`
+                              {busyActionKey ===
+                              `${isByo ? pool.qualifiedNodeId : 'default'}:migrate`
                                 ? t.selfServiceSwitching
                                 : t.selfServiceActivateMigrateAction}
                             </span>
@@ -667,42 +800,58 @@ export function SelfServiceStoragePanel({
                       </>
                     )}
 
-                    {confirmDeleteNodeId === node.qualifiedNodeId ? (
-                      <div className="inline-flex items-center gap-1.5 rounded-sl-md border border-sl-border-strong bg-sl-canvas px-2.5 py-1 text-xs">
-                        <span className="text-sl-warning-text">{t.selfServiceDeleteConfirm}</span>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteNode(node.qualifiedNodeId)}
-                          disabled={isBusy}
-                          className="rounded-sl-sm bg-sl-danger px-2.5 py-1 font-medium text-white whitespace-nowrap"
-                        >
-                          {t.confirm}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteNodeId(null)}
-                          className="rounded-sl-sm border border-sl-border px-2 py-1 text-sl-muted hover:text-sl-heading whitespace-nowrap"
-                        >
-                          {t.cancel}
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteNodeId(node.qualifiedNodeId)}
-                        disabled={isBusy || isActive}
-                        title={
-                          isActive
-                            ? locale === 'en'
-                              ? 'Switch to another storage node before deleting.'
-                              : 'Wechsle zuerst auf einen anderen Speicher-Node.'
-                            : undefined
-                        }
-                        className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs text-sl-muted whitespace-nowrap transition-colors hover:border-sl-danger hover:text-sl-danger-text disabled:opacity-40"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>{t.deleteAction}</span>
-                      </button>
+                    {isByo && (
+                      <>
+                        {confirmDeleteNodeId === pool.qualifiedNodeId ? (
+                          <div className="inline-flex items-center gap-1.5 rounded-sl-md border border-sl-border-strong bg-sl-canvas px-2.5 py-1 text-xs">
+                            <span className="text-sl-warning-text">
+                              {t.selfServiceDeleteConfirm}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleDeleteNode(
+                                  pool.driverId,
+                                  pool.nodeId,
+                                  pool.qualifiedNodeId
+                                )
+                              }
+                              disabled={isReadOnly || isBusy}
+                              className="rounded-sl-sm bg-sl-danger px-2.5 py-1 font-medium text-white whitespace-nowrap"
+                            >
+                              {t.confirm}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteNodeId(null)}
+                              className="rounded-sl-sm border border-sl-border px-2 py-1 text-sl-muted hover:text-sl-heading whitespace-nowrap"
+                            >
+                              {t.cancel}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteNodeId(pool.qualifiedNodeId)}
+                            disabled={isReadOnly || isBusy || isActive || pool.objectsCount > 0}
+                            title={
+                              isActive
+                                ? locale === 'en'
+                                  ? 'Switch to another storage node before deleting.'
+                                  : 'Wechsle zuerst auf einen anderen Speicher-Node.'
+                                : pool.objectsCount > 0
+                                  ? locale === 'en'
+                                    ? 'Move existing objects to another pool before deleting.'
+                                    : 'Verschiebe zuerst alle Objekte auf einen anderen Pool.'
+                                  : undefined
+                            }
+                            className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs text-sl-muted whitespace-nowrap transition-colors hover:border-sl-danger hover:text-sl-danger-text disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>{t.deleteAction}</span>
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -712,7 +861,35 @@ export function SelfServiceStoragePanel({
         )}
       </section>
 
-      {/* Section 3: Einrichtungs-Wizard (dynamisch aus driver.configSchema) */}
+      {/* Section 3: Objekt-Standorte & feingranulare Migration */}
+      <section className="rounded-sl-lg border border-sl-border bg-sl-surface shadow-sl-surface">
+        <div className="border-b border-sl-border px-6 py-4">
+          <h2 className="text-base font-semibold text-sl-heading">{t.locationsTitle}</h2>
+          <p className="mt-1 text-xs text-sl-muted">{t.locationsDesc}</p>
+        </div>
+
+        <ScopeLocationsExplorer
+          scopeLabel={scopeLabel}
+          locations={locations}
+          pools={pools}
+          loading={loading}
+          readOnly={isReadOnly}
+          locale={locale}
+          onMigrateObjects={(params) =>
+            api.migrateSelfServiceObjects({
+              objectKeys: params.objectKeys,
+              targetNodeId: params.targetNodeId,
+              cleanupDelayMinutes: params.cleanupDelayMinutes,
+            })
+          }
+          onAfterMigrate={async () => {
+            await loadAll();
+            if (onContextRefresh) await onContextRefresh();
+          }}
+        />
+      </section>
+
+      {/* Section 4: Einrichtungs-Wizard für zusätzliche BYO-Nodes */}
       <section className="rounded-sl-lg border border-sl-border bg-sl-surface shadow-sl-surface">
         <div className="border-b border-sl-border px-6 py-4">
           <h2 className="text-base font-semibold text-sl-heading">{t.selfServiceWizardTitle}</h2>
@@ -746,9 +923,10 @@ export function SelfServiceStoragePanel({
                 {selfServiceDrivers.length > 1 ? (
                   <select
                     id="byo-driver-select"
+                    disabled={isReadOnly}
                     value={selectedDriver.driverId}
                     onChange={(e) => handleDriverSelect(e.target.value)}
-                    className="w-full rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-2 text-sm text-sl-heading focus:border-sl-accent focus:outline-none"
+                    className="w-full rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-2 text-sm text-sl-heading focus:border-sl-accent focus:outline-none disabled:opacity-50"
                   >
                     {selfServiceDrivers.map((drv) => (
                       <option key={drv.driverId} value={drv.driverId}>
@@ -777,16 +955,16 @@ export function SelfServiceStoragePanel({
                   id="byo-node-label"
                   type="text"
                   required
+                  disabled={isReadOnly}
                   maxLength={80}
                   value={nodeLabel}
                   onChange={(e) => setNodeLabel(e.target.value)}
                   placeholder={t.selfServiceNodeLabelPlaceholder}
-                  className="w-full rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-2 text-sm text-sl-heading placeholder:text-sl-subtle focus:border-sl-accent focus:outline-none"
+                  className="w-full rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-2 text-sm text-sl-heading placeholder:text-sl-subtle focus:border-sl-accent focus:outline-none disabled:opacity-50"
                 />
               </div>
             </div>
 
-            {/* Dynamische Schema-Felder des gewählten Drivers */}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {selectedDriver.configSchema.map((field) => {
                 const inputId = `byo-field-${selectedDriver.driverId}-${field.key}`;
@@ -802,13 +980,14 @@ export function SelfServiceStoragePanel({
                       <input
                         id={inputId}
                         type="checkbox"
+                        disabled={isReadOnly}
                         checked={Boolean(value)}
                         onChange={(e) => handleFieldChange(field.key, e.target.checked)}
                         className="mt-0.5 h-4 w-4 rounded border-sl-border-strong bg-sl-canvas accent-sl-accent"
                       />
                       <label
                         htmlFor={inputId}
-                        className="text-xs font-medium text-sl-heading cursor-pointer"
+                        className="cursor-pointer text-xs font-medium text-sl-heading"
                       >
                         {fieldLabel}
                       </label>
@@ -829,9 +1008,10 @@ export function SelfServiceStoragePanel({
                       <select
                         id={inputId}
                         required={field.required}
+                        disabled={isReadOnly}
                         value={typeof value === 'string' ? value : ''}
                         onChange={(e) => handleFieldChange(field.key, e.target.value)}
-                        className="w-full rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-2 text-sm text-sl-heading focus:border-sl-accent focus:outline-none"
+                        className="w-full rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-2 text-sm text-sl-heading focus:border-sl-accent focus:outline-none disabled:opacity-50"
                       >
                         {!field.required && <option value="">—</option>}
                         {field.options.map((opt) => (
@@ -869,11 +1049,12 @@ export function SelfServiceStoragePanel({
                               : 'text'
                         }
                         required={field.required}
+                        disabled={isReadOnly}
                         autoComplete="off"
                         value={typeof value === 'string' ? value : ''}
                         onChange={(e) => handleFieldChange(field.key, e.target.value)}
                         placeholder={field.placeholder}
-                        className={`w-full rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-2 font-mono text-xs text-sl-heading placeholder:text-sl-subtle focus:border-sl-accent focus:outline-none ${
+                        className={`w-full rounded-sl-md border border-sl-border-strong bg-sl-canvas px-3 py-2 font-mono text-xs text-sl-heading placeholder:text-sl-subtle focus:border-sl-accent focus:outline-none disabled:opacity-50 ${
                           isPassword ? 'pr-10' : ''
                         }`}
                       />
@@ -904,7 +1085,6 @@ export function SelfServiceStoragePanel({
               })}
             </div>
 
-            {/* Verbindungstest-Ergebnis */}
             {testResult && (
               <div
                 role="status"
@@ -928,11 +1108,11 @@ export function SelfServiceStoragePanel({
               </div>
             )}
 
-            {/* Aktivierungs- & Migrationsoptionen */}
             <div className="space-y-2.5 border-t border-sl-border pt-4">
-              <label className="flex items-start gap-2.5 cursor-pointer">
+              <label className="flex cursor-pointer items-start gap-2.5">
                 <input
                   type="checkbox"
+                  disabled={isReadOnly}
                   checked={activateAfterSave}
                   onChange={(e) => {
                     setActivateAfterSave(e.target.checked);
@@ -940,35 +1120,35 @@ export function SelfServiceStoragePanel({
                   }}
                   className="mt-0.5 h-4 w-4 rounded border-sl-border-strong bg-sl-canvas accent-sl-accent"
                 />
-                <span className="text-xs font-medium text-sl-heading">
-                  {t.selfServiceActivateAfterSave}
-                </span>
+                <div>
+                  <span className="text-xs font-medium text-sl-heading">
+                    {t.selfServiceActivateAfterSave}
+                  </span>
+                  <p className="mt-0.5 text-xs text-sl-muted">{t.selfServiceMigrateHint}</p>
+                </div>
               </label>
 
               {activateAfterSave && hasUsedData && (
-                <label className="ml-6 flex items-start gap-2.5 cursor-pointer">
+                <label className="ml-6 flex cursor-pointer items-start gap-2.5">
                   <input
                     type="checkbox"
+                    disabled={isReadOnly}
                     checked={migrateOnActivate}
                     onChange={(e) => setMigrateOnActivate(e.target.checked)}
                     className="mt-0.5 h-4 w-4 rounded border-sl-border-strong bg-sl-canvas accent-sl-accent"
                   />
-                  <div>
-                    <span className="text-xs font-medium text-sl-heading">
-                      {t.selfServiceMigrateOnActivate}
-                    </span>
-                    <p className="mt-0.5 text-xs text-sl-muted">{t.selfServiceMigrateHint}</p>
-                  </div>
+                  <span className="text-xs font-medium text-sl-heading">
+                    {t.selfServiceMigrateOnActivate}
+                  </span>
                 </label>
               )}
             </div>
 
-            {/* Aktionsleiste */}
             <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
               <button
                 type="button"
                 onClick={() => void handleTestConnection()}
-                disabled={testing || savingNode}
+                disabled={isReadOnly || testing || savingNode}
                 className="inline-flex items-center gap-1.5 rounded-sl-md border border-sl-border-strong bg-sl-canvas px-4 py-2 text-xs font-medium text-sl-heading whitespace-nowrap transition-colors hover:border-sl-accent disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5" />
@@ -977,7 +1157,7 @@ export function SelfServiceStoragePanel({
 
               <button
                 type="submit"
-                disabled={savingNode || testing}
+                disabled={isReadOnly || savingNode || testing}
                 className="rounded-sl-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover disabled:opacity-50"
               >
                 {savingNode
@@ -991,96 +1171,104 @@ export function SelfServiceStoragePanel({
         )}
       </section>
 
-      {/* Section 4: Team-Unterkontingente (nur im Vereins-Scope) */}
-      {scopeMode === 'club' && (
+      {/* Section 5: Kind-Space Unterkontingente (nur im Space-Scope) */}
+      {scopeMode === 'space' && (
         <section className="rounded-sl-lg border border-sl-border bg-sl-surface shadow-sl-surface">
           <div className="border-b border-sl-border px-6 py-4">
             <div className="flex items-center gap-2">
               <Users className="h-4 w-4 text-sl-accent" />
-              <h2 className="text-base font-semibold text-sl-heading">{t.clubTeamsTitle}</h2>
+              <h2 className="text-base font-semibold text-sl-heading">{t.childSpacesTitle}</h2>
             </div>
-            <p className="mt-1 text-xs text-sl-muted">{t.clubTeamsDesc}</p>
+            <p className="mt-1 text-xs text-sl-muted">{t.childSpacesDesc}</p>
           </div>
 
-          {!teamsSupported ? (
-            <div className="px-6 py-6 text-sm text-sl-muted">{t.clubTeamsUnsupportedHint}</div>
-          ) : teams.length === 0 ? (
-            <div className="px-6 py-6 text-sm text-sl-muted">{t.clubTeamsEmpty}</div>
+          {!childSpacesSupported ? (
+            <div className="px-6 py-6 text-sm text-sl-muted">{t.childSpacesUnsupportedHint}</div>
+          ) : childSpaces.length === 0 ? (
+            <div className="px-6 py-6 text-sm text-sl-muted">{t.childSpacesEmpty}</div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-left text-sm">
                 <thead>
                   <tr className="border-b border-sl-border text-xs font-medium text-sl-muted">
-                    <th className="px-6 py-3 font-medium">{t.clubTeamsColTeam}</th>
-                    <th className="px-4 py-3 font-medium">{t.clubTeamsColStatus}</th>
-                    <th className="px-4 py-3 text-right font-medium">{t.clubTeamsColUsed}</th>
-                    <th className="px-4 py-3 font-medium">{t.clubTeamsColSubQuota}</th>
+                    <th className="px-6 py-3 font-medium">{t.childSpacesColSpace}</th>
+                    <th className="px-4 py-3 font-medium">{t.childSpacesColStatus}</th>
+                    <th className="px-4 py-3 text-right font-medium">{t.childSpacesColUsed}</th>
+                    <th className="px-4 py-3 font-medium">{t.childSpacesColSubQuota}</th>
                     <th className="px-6 py-3 text-right font-medium">{t.colActions}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-sl-border">
-                  {teams.map((team) => {
-                    const isEditing = editingTeamId === team.teamId;
-                    const hasFiniteTeamQuota =
-                      typeof team.quotaBytes === 'number' &&
-                      Number.isFinite(team.quotaBytes) &&
-                      team.quotaBytes > 0;
-                    const pct = hasFiniteTeamQuota
-                      ? typeof team.auslastungProzent === 'number' &&
-                        Number.isFinite(team.auslastungProzent)
-                        ? Math.max(0, team.auslastungProzent)
-                        : (team.usedBytes / team.quotaBytes!) * 100
+                  {childSpaces.map((child) => {
+                    const isEditing = editingChildId === child.spaceId;
+                    const hasFiniteQuota =
+                      typeof child.quotaBytes === 'number' &&
+                      Number.isFinite(child.quotaBytes) &&
+                      child.quotaBytes > 0;
+                    const pct = hasFiniteQuota
+                      ? typeof child.auslastungProzent === 'number' &&
+                        Number.isFinite(child.auslastungProzent)
+                        ? Math.max(0, child.auslastungProzent)
+                        : (child.usedBytes / child.quotaBytes!) * 100
                       : null;
                     const barWidth =
                       pct !== null && Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0;
-                    const barTone = team.hardLimitErreicht
+                    const barTone = child.hardLimitErreicht
                       ? 'bg-sl-danger'
-                      : team.softLimitErreicht
+                      : child.softLimitErreicht
                         ? 'bg-sl-accent'
                         : 'bg-sl-success';
 
                     return (
-                      <tr key={team.teamId} className="align-top transition-colors hover:bg-sl-hover/40">
+                      <tr key={child.spaceId} className="align-top transition-colors hover:bg-sl-hover/40">
                         <td className="px-6 py-3.5">
-                          <div className="font-medium text-sl-heading">{team.name}</div>
-                          <div className="mt-0.5 font-mono text-xs text-sl-subtle">{team.slug}</div>
+                          <div className="font-medium text-sl-heading">{child.name}</div>
+                          <div className="mt-0.5 flex items-center gap-1.5 text-xs text-sl-subtle">
+                            <span>{formatSpaceKind(child.kind, locale)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">{child.slug}</span>
+                          </div>
                         </td>
 
                         <td className="px-4 py-3.5 text-xs whitespace-nowrap">
                           <span
                             className={
-                              team.status === 'ACTIVE'
+                              child.status === 'ACTIVE'
                                 ? 'text-sl-success-text'
-                                : 'text-sl-subtle'
+                                : child.status === 'LOCKED'
+                                  ? 'text-sl-warning-text'
+                                  : 'text-sl-subtle'
                             }
                           >
-                            {team.status === 'ACTIVE'
-                              ? t.clubTeamsStatusActive
-                              : t.clubTeamsStatusArchived}
+                            {child.status === 'ACTIVE'
+                              ? t.childSpacesStatusActive
+                              : child.status === 'LOCKED'
+                                ? t.childSpacesStatusLocked
+                                : t.childSpacesStatusArchived}
                           </span>
                         </td>
 
                         <td className="px-4 py-3.5 text-right font-mono text-xs tabular-nums text-sl-heading whitespace-nowrap">
-                          {formatBytes(team.usedBytes, locale)}
+                          {formatBytes(child.usedBytes, locale)}
                         </td>
 
-                        <td className="min-w-[220px] px-4 py-3.5">
+                        <td className="min-w-[230px] px-4 py-3.5">
                           {isEditing ? (
                             <div className="space-y-3 rounded-sl-md border border-sl-border-strong bg-sl-canvas p-3">
                               <div className="flex flex-wrap gap-1 rounded-sl-sm border border-sl-border bg-sl-surface p-1">
                                 {(
                                   [
-                                    { id: 'pool', label: t.clubTeamsModePool },
-                                    { id: 'limited', label: t.clubTeamsModeLimited },
-                                    { id: 'disabled', label: t.clubTeamsModeDisabled },
+                                    { id: 'pool', label: t.childSpacesModePool },
+                                    { id: 'limited', label: t.childSpacesModeLimited },
+                                    { id: 'disabled', label: t.childSpacesModeDisabled },
                                   ] as const
                                 ).map((opt) => (
                                   <button
                                     key={opt.id}
                                     type="button"
-                                    onClick={() => setTeamQuotaMode(opt.id)}
+                                    onClick={() => setChildQuotaMode(opt.id)}
                                     className={`rounded-sl-sm px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
-                                      teamQuotaMode === opt.id
+                                      childQuotaMode === opt.id
                                         ? 'bg-sl-elevated text-sl-heading'
                                         : 'text-sl-muted hover:text-sl-heading'
                                     }`}
@@ -1090,14 +1278,14 @@ export function SelfServiceStoragePanel({
                                 ))}
                               </div>
 
-                              {teamQuotaMode === 'limited' && (
-                                <div className="flex flex-wrap items-center gap-2">
+                              {childQuotaMode === 'limited' && (
+                                <div className="flex items-center gap-1.5">
                                   <input
                                     type="number"
                                     step="any"
                                     min="1"
-                                    value={teamQuotaInput}
-                                    onChange={(e) => handleTeamAmountChange(e.target.value)}
+                                    value={childQuotaInput}
+                                    onChange={(e) => handleChildAmountChange(e.target.value)}
                                     className="w-24 rounded-sl-sm border border-sl-border-strong bg-sl-surface px-2.5 py-1.5 font-mono text-xs tabular-nums text-sl-heading focus:border-sl-accent focus:outline-none"
                                   />
                                   <div className="flex rounded-sl-sm border border-sl-border bg-sl-surface p-0.5">
@@ -1105,9 +1293,9 @@ export function SelfServiceStoragePanel({
                                       <button
                                         key={u}
                                         type="button"
-                                        onClick={() => handleTeamUnitChange(u)}
-                                        className={`rounded-sl-sm px-2 py-1 font-mono text-xs font-medium ${
-                                          teamQuotaUnit === u
+                                        onClick={() => handleChildUnitChange(u)}
+                                        className={`rounded-sl-sm px-2 py-1 font-mono text-xs whitespace-nowrap ${
+                                          childQuotaUnit === u
                                             ? 'bg-sl-elevated text-sl-heading'
                                             : 'text-sl-muted'
                                         }`}
@@ -1116,49 +1304,60 @@ export function SelfServiceStoragePanel({
                                       </button>
                                     ))}
                                   </div>
-                                  <div className="flex items-center gap-1">
-                                    <span className="text-xs text-sl-muted">Soft</span>
-                                    <input
-                                      type="number"
-                                      min={50}
-                                      max={99}
-                                      step={1}
-                                      value={teamSoftLimit}
-                                      onChange={(e) => setTeamSoftLimit(e.target.value)}
-                                      className="w-16 rounded-sl-sm border border-sl-border-strong bg-sl-surface px-2 py-1.5 text-right font-mono text-xs tabular-nums text-sl-heading focus:border-sl-accent focus:outline-none"
-                                    />
-                                    <span className="font-mono text-xs text-sl-muted">%</span>
-                                  </div>
                                 </div>
                               )}
 
-                              <div className="flex items-center justify-end gap-2">
+                              <div className="flex items-center justify-between gap-2 text-xs">
+                                <span className="text-sl-muted">{t.softLimitLabel}</span>
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="number"
+                                    min={50}
+                                    max={99}
+                                    value={childSoftLimit}
+                                    onChange={(e) => setChildSoftLimit(e.target.value)}
+                                    className="w-16 rounded-sl-sm border border-sl-border-strong bg-sl-surface px-2 py-1 text-right font-mono text-xs tabular-nums text-sl-heading"
+                                  />
+                                  <span className="font-mono text-sl-muted">%</span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-end gap-2 pt-1">
                                 <button
                                   type="button"
-                                  onClick={() => setEditingTeamId(null)}
-                                  className="rounded-sl-sm border border-sl-border px-2.5 py-1 text-xs text-sl-muted hover:text-sl-heading"
+                                  onClick={() => setEditingChildId(null)}
+                                  disabled={savingChildQuota}
+                                  className="rounded-sl-sm border border-sl-border px-2.5 py-1 text-xs text-sl-muted hover:text-sl-heading whitespace-nowrap"
                                 >
                                   {t.cancel}
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => void handleSaveTeamQuota(team.teamId)}
-                                  disabled={savingTeamQuota}
-                                  className="rounded-sl-sm bg-sl-accent px-3 py-1 text-xs font-semibold text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50"
+                                  onClick={() => void handleSaveChildQuota(child.spaceId)}
+                                  disabled={savingChildQuota}
+                                  className="rounded-sl-sm bg-sl-accent px-3 py-1 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap"
                                 >
-                                  {savingTeamQuota ? t.saving : t.save}
+                                  {savingChildQuota ? t.saving : t.save}
                                 </button>
                               </div>
                             </div>
-                          ) : hasFiniteTeamQuota ? (
+                          ) : child.quotaBytes === null ? (
+                            <span className="text-xs text-sl-muted">
+                              {t.childSpacesInheritedPool}
+                            </span>
+                          ) : child.quotaBytes === 0 ? (
+                            <span className="text-xs font-medium text-sl-warning-text">
+                              {t.stateDisabled}
+                            </span>
+                          ) : (
                             <div className="space-y-1.5">
                               <div className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums">
                                 <span className="text-sl-primary">
-                                  {formatBytes(team.quotaBytes!, locale)}
+                                  {formatBytes(child.quotaBytes, locale)}
                                 </span>
                                 <span className="text-sl-muted">
                                   {pct !== null ? `${pct.toFixed(1)} %` : '—'} · Soft{' '}
-                                  {team.softLimitPercent}%
+                                  {child.softLimitPercent}%
                                 </span>
                               </div>
                               <div className="h-1.5 w-full overflow-hidden rounded-full bg-sl-canvas">
@@ -1168,12 +1367,6 @@ export function SelfServiceStoragePanel({
                                 />
                               </div>
                             </div>
-                          ) : (
-                            <span className="font-mono text-xs text-sl-muted">
-                              {team.quotaBytes === 0
-                                ? t.stateDisabled
-                                : t.clubTeamsInheritedPool}
-                            </span>
                           )}
                         </td>
 
@@ -1181,11 +1374,12 @@ export function SelfServiceStoragePanel({
                           {!isEditing && (
                             <button
                               type="button"
-                              onClick={() => startEditingTeam(team)}
-                              className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading"
+                              disabled={isReadOnly || child.status !== 'ACTIVE'}
+                              onClick={() => startEditingChildSpace(child)}
+                              className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-40"
                             >
                               <SlidersHorizontal className="h-3.5 w-3.5" />
-                              <span>{t.clubTeamsEditQuota}</span>
+                              <span>{t.childSpacesEditQuota}</span>
                             </button>
                           )}
                         </td>

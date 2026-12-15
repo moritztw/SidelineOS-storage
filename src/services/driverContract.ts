@@ -23,7 +23,10 @@ export type StorageRouterErrorCode =
   | 'AMBIGUOUS_NODE_ID'
   | 'DIRECT_PRESIGN_UNSUPPORTED'
   | 'MULTIPART_UNSUPPORTED'
-  | 'DRIVER_OPERATION_FAILED';
+  | 'DRIVER_OPERATION_FAILED'
+  | 'DB_NOT_BOUND'
+  | 'MIGRATION_HANDLER_UNAVAILABLE'
+  | 'COPY_HANDLER_UNAVAILABLE';
 
 export class StorageRouterError extends Error {
   readonly code: StorageRouterErrorCode;

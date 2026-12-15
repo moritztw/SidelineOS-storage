@@ -1,11 +1,12 @@
-import type { UnterstuetzteSprache } from '@sidelineos/plugin-sdk';
+import type { SpaceKind, UnterstuetzteSprache } from '@sidelineos/plugin-sdk';
+import type { StoragePoolKind } from '../types/storage';
 
 export interface StorageWoerterbuch {
   overviewTitle: string;
   overviewSubtitle: string;
   quotasTitle: string;
   quotasSubtitle: string;
-  tabClubs: string;
+  tabSpaces: string;
   tabUsers: string;
   refresh: string;
   loading: string;
@@ -29,6 +30,7 @@ export interface StorageWoerterbuch {
   noNodesYet: string;
   driverCapabilityPresign: string;
   driverCapabilityMultipart: string;
+  driverCapabilitySelfService: string;
   supported: string;
   unsupported: string;
   defaultNodeBadge: string;
@@ -64,14 +66,14 @@ export interface StorageWoerterbuch {
   colResult: string;
   colProcessed: string;
   colTime: string;
-  scopeClubLabel: string;
+  scopeSpaceLabel: string;
   scopeUserLabel: string;
-  scopeTeamLabel: string;
   nodeScopeSystem: string;
   nodeScopeByoPrefix: string;
-  driverCapabilitySelfService: string;
   jobReconcile: string;
   jobMigrate: string;
+  jobMigrateObjects: string;
+  jobCopyObjects: string;
   jobCleanup: string;
   jobSucceeded: string;
   jobFailed: string;
@@ -90,31 +92,39 @@ export interface StorageWoerterbuch {
   confirmBulkApply: string;
   applying: string;
   setDefaultRow: string;
+  poolFilterOwnOnly: string;
+  poolFilterAllSpaces: string;
   filterAll: string;
   filterDisabled: string;
   filterWarning: string;
   filterHardLimit: string;
   filterNoLimit: string;
   filterUnlimited: string;
-  searchClubsPlaceholder: string;
+  searchSpacesPlaceholder: string;
   searchUsersPlaceholder: string;
-  colClubName: string;
+  colSpaceName: string;
   colUserName: string;
+  colPoolMode: string;
   colNode: string;
   colUsage: string;
   colQuota: string;
   colState: string;
+  poolModeOwn: string;
+  poolModeInherit: string;
   stateNormal: string;
   stateDisabled: string;
   stateWarning: string;
   stateHardLimit: string;
   stateUnconfigured: string;
   stateUnlimited: string;
+  stateArchived: string;
+  stateLocked: string;
   actionQuota: string;
   actionReconcile: string;
   actionMigrate: string;
+  actionObjects: string;
   reconciling: string;
-  noClubsMatch: string;
+  noSpacesMatch: string;
   noUsersMatch: string;
   usersUnsupportedHint: string;
   quotaModalTitle: string;
@@ -149,22 +159,33 @@ export interface StorageWoerterbuch {
   capabilitiesTitle: string;
   capabilityApproved: string;
   capabilityPending: string;
-  // Self-Service BYO Storage & Club Team Sub-Quotas
+  // Self-Service, Multi-Pool, Object Locations & Child-Space Sub-Quotas
   selfServiceAccountTitle: string;
   selfServiceAccountSubtitle: string;
-  selfServiceClubTitle: string;
-  selfServiceClubSubtitle: string;
+  selfServiceSpaceTitle: string;
+  selfServiceSpaceSubtitle: string;
   selfServiceStatusTitle: string;
   selfServiceModeSystem: string;
   selfServiceModeByo: string;
+  selfServiceModeInherited: string;
   selfServiceActiveNodeLabel: string;
   selfServiceUsedLabel: string;
   selfServiceQuotaLabel: string;
   selfServiceByoLimitHint: string;
   selfServiceSystemDisabledHint: string;
+  selfServiceInheritedHint: string;
   selfServiceSwitchToSystem: string;
   selfServiceSwitchToSystemMigrate: string;
   selfServiceSwitching: string;
+  spaceArchivedBannerTitle: string;
+  spaceArchivedBannerBody: string;
+  spaceLockedBannerTitle: string;
+  spaceLockedBannerBody: string;
+  poolsInventoryTitle: string;
+  poolsInventoryDesc: string;
+  poolsNoEntries: string;
+  poolDefaultUploadTarget: string;
+  poolObjectsUnit: string;
   selfServiceOwnNodesTitle: string;
   selfServiceOwnNodesDesc: string;
   selfServiceNoOwnNodes: string;
@@ -194,32 +215,60 @@ export interface StorageWoerterbuch {
   selfServiceNodeDeleted: string;
   selfServiceShowSecret: string;
   selfServiceHideSecret: string;
-  clubTeamsTitle: string;
-  clubTeamsDesc: string;
-  clubTeamsEmpty: string;
-  clubTeamsUnsupportedHint: string;
-  clubTeamsColTeam: string;
-  clubTeamsColStatus: string;
-  clubTeamsColUsed: string;
-  clubTeamsColSubQuota: string;
-  clubTeamsInheritedPool: string;
-  clubTeamsEditQuota: string;
-  clubTeamsModePool: string;
-  clubTeamsModeDisabled: string;
-  clubTeamsModeLimited: string;
-  clubTeamsQuotaSaved: string;
-  clubTeamsStatusActive: string;
-  clubTeamsStatusArchived: string;
+  // Object Explorer & Fine-Grained Object Migration
+  locationsTitle: string;
+  locationsDesc: string;
+  locationsEmpty: string;
+  locationsSearchPlaceholder: string;
+  locationsAllPools: string;
+  locationsAllPlugins: string;
+  locationsSelectEntity: string;
+  locationsSelectedCount: string;
+  locationsMoveSelected: string;
+  locationsColObject: string;
+  locationsColPluginEntity: string;
+  locationsColPoolNode: string;
+  locationsColSize: string;
+  objectMigrationTitle: string;
+  objectMigrationSubtitle: string;
+  objectMigrationSelectedLabel: string;
+  objectMigrationTargetPoolLabel: string;
+  objectMigrationNoTargetPools: string;
+  objectMigrationQuotaDeltaTitle: string;
+  objectMigrationQuotaFreeing: string;
+  objectMigrationQuotaConsuming: string;
+  objectMigrationQuotaNeutral: string;
+  objectMigrationStart: string;
+  objectMigrationRunning: string;
+  objectMigrationDoneTitle: string;
+  // Child-Space Sub-Quotas
+  childSpacesTitle: string;
+  childSpacesDesc: string;
+  childSpacesEmpty: string;
+  childSpacesUnsupportedHint: string;
+  childSpacesColSpace: string;
+  childSpacesColStatus: string;
+  childSpacesColUsed: string;
+  childSpacesColSubQuota: string;
+  childSpacesInheritedPool: string;
+  childSpacesEditQuota: string;
+  childSpacesModePool: string;
+  childSpacesModeDisabled: string;
+  childSpacesModeLimited: string;
+  childSpacesQuotaSaved: string;
+  childSpacesStatusActive: string;
+  childSpacesStatusArchived: string;
+  childSpacesStatusLocked: string;
 }
 
 const DE: StorageWoerterbuch = {
   overviewTitle: 'Speicher-Übersicht & Driver',
   overviewSubtitle:
-    'Backend-agnostische Orchestrierung aller registrierten Storage-Driver, Nodes, Cleanup-Aufträge und System-Jobs.',
+    'Backend-agnostische Orchestrierung aller registrierten Storage-Driver, Multi-Pool-Nodes, Cleanup-Aufträge und System-Jobs.',
   quotasTitle: 'Speicher-Quotas',
   quotasSubtitle:
-    'Zentrale Kontingente für Vereine und persönliche Benutzer-Speicherpools, exakter Verbrauchsabgleich und verifizierte Migrationen.',
-  tabClubs: 'Vereine',
+    'Hierarchische Kontingente für Spaces und persönliche Benutzer-Speicherpools, Multi-Pool-Abgleich und feingranulare Datenmigrationen.',
+  tabSpaces: 'Spaces',
   tabUsers: 'Benutzer',
   refresh: 'Aktualisieren',
   loading: 'Daten werden geladen…',
@@ -232,7 +281,7 @@ const DE: StorageWoerterbuch = {
   kpiDrivers: 'Registrierte Driver',
   kpiActiveNodes: 'Aktive Nodes',
   kpiCleanupDue: 'Fällige Cleanup-Einträge',
-  kpiDefaultQuota: 'Vereins-Standard',
+  kpiDefaultQuota: 'Space-Standard',
   driversSectionTitle: 'Registrierte Storage-Driver-Plugins',
   driversSectionDesc:
     'Konkrete Speicher-Backends binden sich über die privilegierte Capability storage:driver an diesen Provider an.',
@@ -276,7 +325,7 @@ const DE: StorageWoerterbuch = {
   colLastError: 'Letzter Fehler',
   colActions: 'Aktionen',
   jobsSectionTitle: 'Job-Verlauf',
-  jobsSectionDesc: 'Protokoll der letzten Verbrauchsabgleiche, Migrationen und Cleanup-Läufe.',
+  jobsSectionDesc: 'Protokoll der letzten Verbrauchsabgleiche, Migrationen, Objekt-Kopien und Cleanup-Läufe.',
   jobsEmpty: 'Noch keine protokollierten Storage-Jobs vorhanden.',
   colJobType: 'Typ',
   colScope: 'Scope / Ziel',
@@ -284,63 +333,72 @@ const DE: StorageWoerterbuch = {
   colResult: 'Status',
   colProcessed: 'Objekte / Volumen',
   colTime: 'Zeitpunkt',
-  scopeClubLabel: 'Verein',
+  scopeSpaceLabel: 'Space',
   scopeUserLabel: 'Benutzer',
-  scopeTeamLabel: 'Team',
   nodeScopeSystem: 'System',
   nodeScopeByoPrefix: 'BYO',
   jobReconcile: 'Abgleich',
-  jobMigrate: 'Migration',
+  jobMigrate: 'Pool-Migration',
+  jobMigrateObjects: 'Objekt-Migration',
+  jobCopyObjects: 'Cross-Scope-Kopie',
   jobCleanup: 'Cleanup',
   jobSucceeded: 'Erfolgreich',
   jobFailed: 'Fehlgeschlagen',
-  defaultPolicyTitle: 'Globale Vereins-Standard-Quota',
+  defaultPolicyTitle: 'Globale Space-Standard-Quota',
   defaultPolicySubtitle:
-    'Wird direkt mit SidelineOS-Core synchronisiert und automatisch auf alle neu angelegten Vereine angewendet.',
+    'Wird direkt mit SidelineOS-Core synchronisiert und auf neue Spaces mit eigenem Speicherpool angewendet.',
   userDefaultPolicyTitle: 'Globale Benutzer-Standard-Quota',
   userDefaultPolicySubtitle:
     'Standard-Kontingent für neue Benutzerkonten. Ab Werk 0 MB (Uploads gesperrt bis zur bewussten Freigabe).',
   defaultLimitLabel: 'Standard-Limit',
   softLimitLabel: 'Soft-Limit (%)',
   savePolicy: 'Standard speichern',
-  policySaved: 'Vereins-Standard-Quota gespeichert und mit Core synchronisiert.',
+  policySaved: 'Space-Standard-Quota gespeichert und mit Core synchronisiert.',
   userPolicySaved: 'Benutzer-Standard-Quota gespeichert und mit Core synchronisiert.',
-  unconfiguredBannerTitle: 'Vereine ohne absolutes Speicherlimit erkannt',
+  unconfiguredBannerTitle: 'Spaces mit eigenem Pool ohne absolutes Speicherlimit erkannt',
   unconfiguredBannerBody:
-    'Vereine besitzen aktuell noch keinen konfigurierten Quota-Wert (NULL) und sind nicht als bewusst unbegrenzt markiert.',
+    'Spaces mit eigenem Speicherpool besitzen aktuell noch keinen konfigurierten Quota-Wert (NULL) und sind nicht als bewusst unbegrenzt markiert.',
   applyDefaultBulk: 'Standard-Quota anwenden',
-  confirmBulkApply: 'Standard-Quota jetzt auf alle unkonfigurierten Vereine anwenden?',
+  confirmBulkApply: 'Standard-Quota jetzt auf alle unkonfigurierten Spaces mit eigenem Pool anwenden?',
   applying: 'Wird angewendet…',
   setDefaultRow: 'Standard setzen',
+  poolFilterOwnOnly: 'Nur eigene Pools',
+  poolFilterAllSpaces: 'Alle Spaces',
   filterAll: 'Alle',
   filterDisabled: 'Gesperrt (0 MB)',
   filterWarning: 'Warnung',
   filterHardLimit: 'Limit erreicht',
   filterNoLimit: 'Kein Limit',
   filterUnlimited: 'Unbegrenzt',
-  searchClubsPlaceholder: 'Verein, Slug oder Node suchen…',
+  searchSpacesPlaceholder: 'Space, Slug, Typ oder Node suchen…',
   searchUsersPlaceholder: 'Name, Benutzername, UUID oder Node suchen…',
-  colClubName: 'Verein',
+  colSpaceName: 'Space & Hierarchie',
   colUserName: 'Benutzer',
-  colNode: 'Zugewiesener Node',
+  colPoolMode: 'Speicherpool',
+  colNode: 'Aktiver Upload-Node',
   colUsage: 'Belegt',
   colQuota: 'Limit & Auslastung',
   colState: 'Zustand',
+  poolModeOwn: 'Eigener Pool',
+  poolModeInherit: 'Geerbt',
   stateNormal: 'Normal',
   stateDisabled: 'Gesperrt (0 MB)',
   stateWarning: 'Warnung',
   stateHardLimit: 'Limit erreicht',
   stateUnconfigured: 'Kein Limit (Standard ausstehend)',
   stateUnlimited: 'Unbegrenzt',
+  stateArchived: 'Archiviert',
+  stateLocked: 'Gesperrt (Umzug)',
   actionQuota: 'Quota',
   actionReconcile: 'Abgleichen',
-  actionMigrate: 'Migrieren',
+  actionMigrate: 'Pool migrieren',
+  actionObjects: 'Objekte',
   reconciling: 'Gleiche ab…',
-  noClubsMatch: 'Keine Vereine für den gewählten Filter gefunden.',
+  noSpacesMatch: 'Keine Spaces für den gewählten Filter gefunden.',
   noUsersMatch: 'Keine Benutzer für den gewählten Filter gefunden.',
   usersUnsupportedHint:
     'Persönliche Benutzer-Speicherpools erfordern eine SidelineOS-Core-Version mit aktiviertem User-Storage-Scope.',
-  quotaModalTitle: 'Vereins-Speicher-Quota bearbeiten',
+  quotaModalTitle: 'Space-Speicher-Quota bearbeiten',
   quotaModalUserTitle: 'Benutzer-Speicher-Quota bearbeiten',
   quotaModeDisabled: 'Gesperrt (0 MB)',
   quotaModeLimited: 'Begrenzt (MB / GB)',
@@ -352,14 +410,14 @@ const DE: StorageWoerterbuch = {
   quotaPreviewSoft: 'Soft-Limit-Warnung',
   quotaPreviewUsage: 'Aktuelle Auslastung',
   quotaDisabledNotice:
-    'Mit 0 MB sind Uploads in den persönlichen Speicherpool dieses Benutzers gesperrt. Bestehende Dateien bleiben les- und löschbar.',
+    'Mit 0 MB sind Uploads in den System-Speicherpool gesperrt. Bestehende Dateien bleiben les- und löschbar; eigene BYO-Nodes bleiben nutzbar.',
   quotaUnlimitedNotice:
-    'Dieser Verein wird explizit als unbegrenzt markiert (explicitUnlimited = true) und bei Bulk-Standard-Quota-Läufen übersprungen.',
+    'Dieser Space wird explizit als unbegrenzt markiert (explicitUnlimited = true) und bei Bulk-Standard-Quota-Läufen übersprungen.',
   quotaUserUnlimitedNotice:
     'Dieser Benutzer-Speicherpool wird explizit als unbegrenzt markiert (explicitUnlimited = true).',
   quotaUnconfiguredHint:
-    'Für diesen Verein war bisher kein absolutes Limit gesetzt (NULL). Das Feld ist mit der globalen Standard-Quota vorausgefüllt.',
-  migrationModalTitle: 'Verein auf Ziel-Node migrieren',
+    'Für diesen Space war bisher kein absolutes Limit gesetzt (NULL). Das Feld ist mit der globalen Standard-Quota vorausgefüllt.',
+  migrationModalTitle: 'Gesamten Space-Pool auf Ziel-Node migrieren',
   migrationModalUserTitle: 'Benutzer-Speicherpool migrieren',
   migrationSourceLabel: 'Aktueller Quell-Node',
   migrationTargetLabel: 'Ziel-Node auswählen',
@@ -371,9 +429,9 @@ const DE: StorageWoerterbuch = {
     'Quellobjekte werden erst nach Ablauf der Schutzfrist über die zentrale Cleanup-Queue entfernt.',
   migrationPipelineTitle: 'Verifikationsablauf',
   migrationPipelineSummary:
-    '1. readObjectStream vom Quell-Driver · 2. writeObjectStream zum Ziel-Driver · 3. statObject-Größen-/ETag-Prüfung · 4. Atomare Umschaltung (assignClubNode) · 5. Verzögerte Cleanup-Queue',
+    '1. readObjectStream (spaces/<id>/) · 2. writeObjectStream zum Ziel-Driver · 3. statObject-Prüfung · 4. Objekt-Standorte aktualisieren & assignSpaceNode · 5. Verzögerte Cleanup-Queue',
   migrationPipelineUserSummary:
-    '1. readObjectStream (users/<uuid>/) · 2. writeObjectStream zum Ziel-Driver · 3. statObject-Größen-/ETag-Prüfung · 4. Atomare Umschaltung (assignUserNode) · 5. Verzögerte Cleanup-Queue',
+    '1. readObjectStream (users/<uuid>/) · 2. writeObjectStream zum Ziel-Driver · 3. statObject-Prüfung · 4. Objekt-Standorte aktualisieren & assignUserNode · 5. Verzögerte Cleanup-Queue',
   migrationStart: 'Migration starten',
   migrationRunning: 'Migriere & verifiziere…',
   migrationDoneTitle: 'Migration erfolgreich verifiziert',
@@ -382,32 +440,47 @@ const DE: StorageWoerterbuch = {
   capabilityPending: 'Ausstehend',
   selfServiceAccountTitle: 'Mein Speicher',
   selfServiceAccountSubtitle:
-    'Verwalte deinen persönlichen Speicherpool oder binde einen eigenen S3-kompatiblen Speicher (Bring Your Own Storage) an.',
-  selfServiceClubTitle: 'Vereins-Speicher',
-  selfServiceClubSubtitle:
-    'Verwalte den Vereins-Speicher, binde eigenen S3-Speicher (BYO) an und steuere optionale Unterkontingente für Teams.',
+    'Verwalte deinen persönlichen Speicherpool, binde mehrere eigene S3-Speicher (BYO) an und verschiebe einzelne Datensätze flexibel zwischen Pools.',
+  selfServiceSpaceTitle: 'Space-Speicher',
+  selfServiceSpaceSubtitle:
+    'Verwalte alle verfügbaren Speicherpools dieses Spaces (geerbt, System & BYO), verschiebe einzelne Objekte zwischen Nodes und steuere Unterkontingente für Kind-Spaces.',
   selfServiceStatusTitle: 'Aktiver Speicherstatus',
   selfServiceModeSystem: 'System-Speicher',
   selfServiceModeByo: 'Eigener Speicher (BYO)',
-  selfServiceActiveNodeLabel: 'Aktiver Node',
-  selfServiceUsedLabel: 'Belegt',
+  selfServiceModeInherited: 'Geerbter Eltern-Pool',
+  selfServiceActiveNodeLabel: 'Standard-Upload-Node',
+  selfServiceUsedLabel: 'System-Verbrauch',
   selfServiceQuotaLabel: 'System-Kontingent',
   selfServiceByoLimitHint:
-    'Uploads laufen über deinen eigenen Speicher-Node. Das zentrale System-Hard-Limit greift dabei nicht; dein Verbrauch bleibt zur Übersicht erfasst.',
+    'Neue Uploads laufen über deinen eigenen BYO-Node und belasten das zentrale System-Kontingent nicht. Bestehende Dateien auf anderen Nodes bleiben transparent erreichbar.',
   selfServiceSystemDisabledHint:
-    'System-Uploads sind aktuell auf 0 MB begrenzt. Du kannst dennoch einen eigenen Speicher-Node anbinden und sofort aktivieren.',
-  selfServiceSwitchToSystem: 'Auf System-Speicher wechseln',
-  selfServiceSwitchToSystemMigrate: 'Mit Migration auf System wechseln',
+    'System-Uploads sind aktuell auf 0 MB begrenzt. Du kannst dennoch eigene BYO-Speicher-Nodes anbinden und sofort aktivieren.',
+  selfServiceInheritedHint:
+    'Dieser Space teilt sich den übergeordneten System-Pool. Du kannst zusätzlich eigene BYO-Speicher-Nodes anbinden und Objekte gezielt zwischen Pools verschieben.',
+  selfServiceSwitchToSystem: 'System-Pool als Standard setzen',
+  selfServiceSwitchToSystemMigrate: 'Mit Vollmigration auf System wechseln',
   selfServiceSwitching: 'Wechsle Speicher…',
-  selfServiceOwnNodesTitle: 'Eigene Speicher-Nodes',
+  spaceArchivedBannerTitle: 'Space ist archiviert (Schreibschutz aktiv)',
+  spaceArchivedBannerBody:
+    'In einem archivierten Space sind keine Änderungen an Nodes, Quotas oder Objekt-Migrationen möglich. Bestehende Dateien bleiben lesbar.',
+  spaceLockedBannerTitle: 'Space ist vorübergehend gesperrt',
+  spaceLockedBannerBody:
+    'Für diesen Space läuft aktuell eine Umzugs- oder Wartungsoperation im Core. Schreibaktionen sind bis zur Freigabe deaktiviert.',
+  poolsInventoryTitle: 'Verfügbare Speicherpools (Multi-Pool)',
+  poolsInventoryDesc:
+    'Alle für diesen Kontext nutzbaren Pools inkl. geerbtem Eltern-Pool, System-Speicher und eigenen BYO-Nodes. Fach-Plugins lesen Dateien automatisch vom jeweiligen physischen Standort.',
+  poolsNoEntries: 'Keine Speicherpools verfügbar.',
+  poolDefaultUploadTarget: 'Standard-Upload-Ziel',
+  poolObjectsUnit: 'Objekte',
+  selfServiceOwnNodesTitle: 'Eigene BYO-Speicher-Nodes',
   selfServiceOwnNodesDesc:
-    'Nur für diesen Kontext sichtbare und isolierte BYO-Nodes. Zugangsdaten werden im Driver verschlüsselt gespeichert.',
-  selfServiceNoOwnNodes: 'Noch kein eigener Speicher-Node eingerichtet.',
-  selfServiceActiveBadge: 'Aktiv',
-  selfServiceActivateAction: 'Aktivieren',
-  selfServiceActivateMigrateAction: 'Mit Migration aktivieren',
+    'Isolierte BYO-Nodes dieses Kontexts (mehrere Nodes parallel möglich, z. B. Schnell-Speicher & Archiv). Zugangsdaten werden im Driver verschlüsselt gespeichert.',
+  selfServiceNoOwnNodes: 'Noch kein eigener BYO-Speicher-Node eingerichtet.',
+  selfServiceActiveBadge: 'Standard-Upload',
+  selfServiceActivateAction: 'Als Upload-Ziel',
+  selfServiceActivateMigrateAction: 'Aktivieren & alle migrieren',
   selfServiceDeleteConfirm: 'Node endgültig entfernen?',
-  selfServiceWizardTitle: 'Eigenen Speicher-Node anbinden',
+  selfServiceWizardTitle: 'Weiteren eigenen Speicher-Node anbinden',
   selfServiceWizardDesc:
     'Teste die Verbindung vor dem Speichern. Geheimnisse werden nach dem Speichern nie im Klartext zurückgegeben.',
   selfServiceNoDriversTitle: 'Kein Self-Service-Storage-Driver verfügbar',
@@ -415,51 +488,79 @@ const DE: StorageWoerterbuch = {
     'Derzeit unterstützt kein registrierter Storage-Driver die Selbstverwaltung eigener Speicher-Nodes. Wende dich bei Bedarf an die Systemadministration.',
   selfServiceDriverLabel: 'Speicher-Driver',
   selfServiceNodeLabelInput: 'Anzeigename',
-  selfServiceNodeLabelPlaceholder: 'z. B. Mein Cloudflare R2 Bucket',
+  selfServiceNodeLabelPlaceholder: 'z. B. Vereins-Archiv (Hetzner / Backblaze B2)',
   selfServiceTestConnection: 'Verbindung testen',
   selfServiceTesting: 'Prüfe Verbindung…',
   selfServiceTestOk: 'Verbindung erfolgreich',
   selfServiceTestFailed: 'Verbindung fehlgeschlagen',
-  selfServiceActivateAfterSave: 'Nach dem Speichern direkt als aktiven Speicher nutzen',
-  selfServiceMigrateOnActivate: 'Bestehende Dateien verifiziert auf den neuen Node migrieren',
+  selfServiceActivateAfterSave: 'Nach dem Speichern direkt als Standard-Upload-Ziel nutzen',
+  selfServiceMigrateOnActivate: 'Alle bestehenden Dateien verifiziert auf den neuen Node migrieren',
   selfServiceMigrateHint:
-    'Vorhandene Dateien werden per Stream kopiert, verifiziert und danach verzögert auf dem Quell-Node bereinigt.',
+    'Alternativ kannst du den Node passiv anbinden und unten im Objekt-Explorer nur ausgewählte Videos oder Datensätze verschieben.',
   selfServiceSaveNode: 'Node speichern',
   selfServiceSaveAndActivate: 'Speichern & aktivieren',
   selfServiceNodeSaved: 'Speicher-Node gespeichert.',
-  selfServiceNodeActivated: 'Aktiver Speicher-Node umgestellt.',
+  selfServiceNodeActivated: 'Standard-Upload-Node umgestellt.',
   selfServiceNodeMigrated: 'Speicher-Node umgestellt und bestehende Dateien verifiziert migriert.',
   selfServiceNodeDeleted: 'Speicher-Node entfernt.',
   selfServiceShowSecret: 'Anzeigen',
   selfServiceHideSecret: 'Verbergen',
-  clubTeamsTitle: 'Team-Unterkontingente',
-  clubTeamsDesc:
-    'Optionale Obergrenzen pro Team innerhalb des Vereins-Speichers. Ohne eigenes Limit nutzt ein Team den gemeinsamen Vereins-Pool.',
-  clubTeamsEmpty: 'In diesem Verein sind derzeit keine Teams vorhanden.',
-  clubTeamsUnsupportedHint:
-    'Team-Unterkontingente erfordern eine SidelineOS-Core-Version mit Team-Quota-Unterstützung.',
-  clubTeamsColTeam: 'Team',
-  clubTeamsColStatus: 'Status',
-  clubTeamsColUsed: 'Belegt',
-  clubTeamsColSubQuota: 'Unterkontingent',
-  clubTeamsInheritedPool: 'Vereins-Pool (kein Limit)',
-  clubTeamsEditQuota: 'Limit ändern',
-  clubTeamsModePool: 'Vereins-Pool',
-  clubTeamsModeDisabled: 'Gesperrt (0 MB)',
-  clubTeamsModeLimited: 'Eigenes Limit',
-  clubTeamsQuotaSaved: 'Team-Unterkontingent gespeichert.',
-  clubTeamsStatusActive: 'Aktiv',
-  clubTeamsStatusArchived: 'Archiviert',
+  locationsTitle: 'Objekt-Standorte & feingranulare Migration',
+  locationsDesc:
+    'Übersicht aller gespeicherten Dateien und ihrer physischen Nodes. Markiere einzelne Dateien oder ganze Plugin-Datensätze (z. B. ein Spielvideo), um sie verlustfrei auf einen anderen Pool zu verschieben.',
+  locationsEmpty: 'Keine protokollierten Objekte für den aktuellen Filter vorhanden.',
+  locationsSearchPlaceholder: 'Dateipfad, Plugin oder Entity-URI suchen…',
+  locationsAllPools: 'Alle Pools',
+  locationsAllPlugins: 'Alle Plugins',
+  locationsSelectEntity: 'Datensatz wählen',
+  locationsSelectedCount: 'ausgewählt',
+  locationsMoveSelected: 'Auswahl auf Pool verschieben',
+  locationsColObject: 'Objekt-Pfad',
+  locationsColPluginEntity: 'Plugin & Datensatz',
+  locationsColPoolNode: 'Physischer Pool / Node',
+  locationsColSize: 'Größe',
+  objectMigrationTitle: 'Ausgewählte Objekte auf Ziel-Pool verschieben',
+  objectMigrationSubtitle:
+    'Die Dateien werden verifiziert kopiert, ihr physischer Standort in der Datenbank aktualisiert und Quellobjekte erst nach Ablauf der Schutzfrist bereinigt.',
+  objectMigrationSelectedLabel: 'Auswahl',
+  objectMigrationTargetPoolLabel: 'Ziel-Speicherpool',
+  objectMigrationNoTargetPools: 'Kein abweichender aktiver Ziel-Pool verfügbar.',
+  objectMigrationQuotaDeltaTitle: 'Auswirkung auf System-Quota',
+  objectMigrationQuotaFreeing: 'System-Kontingent wird entlastet um',
+  objectMigrationQuotaConsuming: 'System-Kontingent wird zusätzlich belegt um',
+  objectMigrationQuotaNeutral: 'Keine Auswirkung auf das zentrale System-Kontingent.',
+  objectMigrationStart: 'Objekte verschieben',
+  objectMigrationRunning: 'Verschiebe & verifiziere…',
+  objectMigrationDoneTitle: 'Objekte erfolgreich verschoben',
+  childSpacesTitle: 'Unterkontingente für Kind-Spaces',
+  childSpacesDesc:
+    'Optionale Obergrenzen für untergeordnete Spaces (z. B. Abteilungen, Teams, Units), die den Speicherpool dieses Spaces erben.',
+  childSpacesEmpty: 'Dieser Space hat derzeit keine direkt untergeordneten Spaces.',
+  childSpacesUnsupportedHint:
+    'Kind-Space-Unterkontingente erfordern SidelineOS-Core v0.3.0 mit Space-Hierarchie-Unterstützung.',
+  childSpacesColSpace: 'Kind-Space',
+  childSpacesColStatus: 'Status',
+  childSpacesColUsed: 'Belegt',
+  childSpacesColSubQuota: 'Unterkontingent',
+  childSpacesInheritedPool: 'Eltern-Pool (kein Limit)',
+  childSpacesEditQuota: 'Limit ändern',
+  childSpacesModePool: 'Eltern-Pool',
+  childSpacesModeDisabled: 'Gesperrt (0 MB)',
+  childSpacesModeLimited: 'Eigenes Limit',
+  childSpacesQuotaSaved: 'Unterkontingent gespeichert.',
+  childSpacesStatusActive: 'Aktiv',
+  childSpacesStatusArchived: 'Archiviert',
+  childSpacesStatusLocked: 'Gesperrt',
 };
 
 const EN: StorageWoerterbuch = {
   overviewTitle: 'Storage Overview & Drivers',
   overviewSubtitle:
-    'Backend-agnostic orchestration across all registered storage drivers, nodes, cleanup tasks, and system jobs.',
+    'Backend-agnostic orchestration across all registered storage drivers, multi-pool nodes, cleanup tasks, and system jobs.',
   quotasTitle: 'Storage Quotas',
   quotasSubtitle:
-    'Central quotas for clubs and personal user storage pools, exact usage reconciliation, and verified migrations.',
-  tabClubs: 'Clubs',
+    'Hierarchical quotas for Spaces and personal user storage pools, multi-pool reconciliation, and fine-grained data migrations.',
+  tabSpaces: 'Spaces',
   tabUsers: 'Users',
   refresh: 'Refresh',
   loading: 'Loading data…',
@@ -472,7 +573,7 @@ const EN: StorageWoerterbuch = {
   kpiDrivers: 'Registered Drivers',
   kpiActiveNodes: 'Active Nodes',
   kpiCleanupDue: 'Due Cleanup Items',
-  kpiDefaultQuota: 'Club Default',
+  kpiDefaultQuota: 'Space Default',
   driversSectionTitle: 'Registered Storage Driver Plugins',
   driversSectionDesc:
     'Concrete storage backends register themselves with this provider via the privileged storage:driver capability.',
@@ -516,7 +617,7 @@ const EN: StorageWoerterbuch = {
   colLastError: 'Last Error',
   colActions: 'Actions',
   jobsSectionTitle: 'Job History',
-  jobsSectionDesc: 'Audit log of recent usage reconciliations, migrations, and cleanup runs.',
+  jobsSectionDesc: 'Audit log of recent reconciliations, migrations, object copies, and cleanup runs.',
   jobsEmpty: 'No storage jobs recorded yet.',
   colJobType: 'Type',
   colScope: 'Scope / Target',
@@ -524,63 +625,72 @@ const EN: StorageWoerterbuch = {
   colResult: 'Status',
   colProcessed: 'Objects / Volume',
   colTime: 'Timestamp',
-  scopeClubLabel: 'Club',
+  scopeSpaceLabel: 'Space',
   scopeUserLabel: 'User',
-  scopeTeamLabel: 'Team',
   nodeScopeSystem: 'System',
   nodeScopeByoPrefix: 'BYO',
   jobReconcile: 'Reconcile',
-  jobMigrate: 'Migration',
+  jobMigrate: 'Pool Migration',
+  jobMigrateObjects: 'Object Migration',
+  jobCopyObjects: 'Cross-Scope Copy',
   jobCleanup: 'Cleanup',
   jobSucceeded: 'Succeeded',
   jobFailed: 'Failed',
-  defaultPolicyTitle: 'Global Club Default Quota',
+  defaultPolicyTitle: 'Global Space Default Quota',
   defaultPolicySubtitle:
-    'Synced directly with SidelineOS-Core and automatically applied to newly created clubs.',
+    'Synced directly with SidelineOS-Core and automatically applied to new Spaces with their own storage pool.',
   userDefaultPolicyTitle: 'Global User Default Quota',
   userDefaultPolicySubtitle:
     'Default quota for new user accounts. Ships at 0 MB (uploads disabled until explicitly enabled).',
   defaultLimitLabel: 'Default Limit',
   softLimitLabel: 'Soft Limit (%)',
   savePolicy: 'Save Default',
-  policySaved: 'Club default quota saved and synced with Core.',
+  policySaved: 'Space default quota saved and synced with Core.',
   userPolicySaved: 'User default quota saved and synced with Core.',
-  unconfiguredBannerTitle: 'Clubs without an absolute storage limit detected',
+  unconfiguredBannerTitle: 'Spaces with own storage pool missing an absolute limit',
   unconfiguredBannerBody:
-    'clubs currently have no configured quota value (NULL) and are not marked as explicitly unlimited.',
+    'Spaces with their own storage pool currently have no configured quota value (NULL) and are not marked as explicitly unlimited.',
   applyDefaultBulk: 'Apply Default Quota',
-  confirmBulkApply: 'Apply the global default quota to all unconfigured clubs now?',
+  confirmBulkApply: 'Apply the global default quota to all unconfigured Spaces with own storage pool?',
   applying: 'Applying…',
   setDefaultRow: 'Set Default',
+  poolFilterOwnOnly: 'Own Pools Only',
+  poolFilterAllSpaces: 'All Spaces',
   filterAll: 'All',
   filterDisabled: 'Disabled (0 MB)',
   filterWarning: 'Warning',
   filterHardLimit: 'Limit Reached',
   filterNoLimit: 'No Limit',
   filterUnlimited: 'Unlimited',
-  searchClubsPlaceholder: 'Search club, slug, or node…',
+  searchSpacesPlaceholder: 'Search space, slug, kind, or node…',
   searchUsersPlaceholder: 'Search name, username, UUID, or node…',
-  colClubName: 'Club',
+  colSpaceName: 'Space & Hierarchy',
   colUserName: 'User',
-  colNode: 'Assigned Node',
+  colPoolMode: 'Storage Pool',
+  colNode: 'Default Upload Node',
   colUsage: 'Used',
   colQuota: 'Limit & Utilization',
   colState: 'State',
+  poolModeOwn: 'Own Pool',
+  poolModeInherit: 'Inherited',
   stateNormal: 'Nominal',
   stateDisabled: 'Disabled (0 MB)',
   stateWarning: 'Warning',
   stateHardLimit: 'Limit Reached',
   stateUnconfigured: 'No Limit (Default Pending)',
   stateUnlimited: 'Unlimited',
+  stateArchived: 'Archived',
+  stateLocked: 'Locked (Transfer)',
   actionQuota: 'Quota',
   actionReconcile: 'Reconcile',
-  actionMigrate: 'Migrate',
+  actionMigrate: 'Migrate Pool',
+  actionObjects: 'Objects',
   reconciling: 'Reconciling…',
-  noClubsMatch: 'No clubs match the selected filter.',
+  noSpacesMatch: 'No Spaces match the selected filter.',
   noUsersMatch: 'No users match the selected filter.',
   usersUnsupportedHint:
     'Personal user storage pools require a SidelineOS-Core version with User Storage Scope enabled.',
-  quotaModalTitle: 'Edit Club Storage Quota',
+  quotaModalTitle: 'Edit Space Storage Quota',
   quotaModalUserTitle: 'Edit User Storage Quota',
   quotaModeDisabled: 'Disabled (0 MB)',
   quotaModeLimited: 'Limited (MB / GB)',
@@ -592,14 +702,14 @@ const EN: StorageWoerterbuch = {
   quotaPreviewSoft: 'Soft Limit Warning',
   quotaPreviewUsage: 'Current Utilization',
   quotaDisabledNotice:
-    'At 0 MB, uploads to this user’s personal storage pool are blocked. Existing files remain readable and deletable.',
+    'At 0 MB, uploads to the system storage pool are blocked. Existing files remain readable and deletable; own BYO nodes remain usable.',
   quotaUnlimitedNotice:
-    'This club will be explicitly marked as unlimited (explicitUnlimited = true) and skipped during bulk default quota runs.',
+    'This Space will be explicitly marked as unlimited (explicitUnlimited = true) and skipped during bulk default quota runs.',
   quotaUserUnlimitedNotice:
     'This user storage pool will be explicitly marked as unlimited (explicitUnlimited = true).',
   quotaUnconfiguredHint:
-    'This club had no absolute limit configured (NULL). The field is prefilled with the global default quota.',
-  migrationModalTitle: 'Migrate Club to Target Node',
+    'This Space had no absolute limit configured (NULL). The field is prefilled with the global default quota.',
+  migrationModalTitle: 'Migrate Entire Space Pool to Target Node',
   migrationModalUserTitle: 'Migrate User Storage Pool',
   migrationSourceLabel: 'Current Source Node',
   migrationTargetLabel: 'Select Target Node',
@@ -611,9 +721,9 @@ const EN: StorageWoerterbuch = {
     'Source objects will only be removed via the central cleanup queue after the grace period elapses.',
   migrationPipelineTitle: 'Verification Pipeline',
   migrationPipelineSummary:
-    '1. readObjectStream from source driver · 2. writeObjectStream to target driver · 3. statObject size/ETag verification · 4. Atomic switch (assignClubNode) · 5. Deferred cleanup queue',
+    '1. readObjectStream (spaces/<id>/) · 2. writeObjectStream to target driver · 3. statObject verification · 4. Update object locations & assignSpaceNode · 5. Deferred cleanup queue',
   migrationPipelineUserSummary:
-    '1. readObjectStream (users/<uuid>/) · 2. writeObjectStream to target driver · 3. statObject size/ETag verification · 4. Atomic switch (assignUserNode) · 5. Deferred cleanup queue',
+    '1. readObjectStream (users/<uuid>/) · 2. writeObjectStream to target driver · 3. statObject verification · 4. Update object locations & assignUserNode · 5. Deferred cleanup queue',
   migrationStart: 'Start Migration',
   migrationRunning: 'Migrating & verifying…',
   migrationDoneTitle: 'Migration Verified Successfully',
@@ -622,32 +732,47 @@ const EN: StorageWoerterbuch = {
   capabilityPending: 'Pending',
   selfServiceAccountTitle: 'My Storage',
   selfServiceAccountSubtitle:
-    'Manage your personal storage pool or connect your own S3-compatible storage bucket (Bring Your Own Storage).',
-  selfServiceClubTitle: 'Club Storage',
-  selfServiceClubSubtitle:
-    'Manage club storage, connect your own S3 storage (BYO), and configure optional team sub-quotas.',
+    'Manage your personal storage pool, connect multiple own S3 buckets (BYO), and move individual datasets between pools.',
+  selfServiceSpaceTitle: 'Space Storage',
+  selfServiceSpaceSubtitle:
+    'Manage all available storage pools for this Space (inherited, system & BYO), move individual objects between nodes, and control child-Space sub-quotas.',
   selfServiceStatusTitle: 'Active Storage Status',
   selfServiceModeSystem: 'System Storage',
   selfServiceModeByo: 'Own Storage (BYO)',
-  selfServiceActiveNodeLabel: 'Active Node',
-  selfServiceUsedLabel: 'Used',
+  selfServiceModeInherited: 'Inherited Parent Pool',
+  selfServiceActiveNodeLabel: 'Default Upload Node',
+  selfServiceUsedLabel: 'System Usage',
   selfServiceQuotaLabel: 'System Quota',
   selfServiceByoLimitHint:
-    'Uploads go directly to your own storage node. The central system hard limit does not block uploads; usage remains tracked for visibility.',
+    'New uploads go directly to your BYO node without counting against system quota. Existing files on other nodes remain transparently accessible.',
   selfServiceSystemDisabledHint:
-    'System uploads are currently limited to 0 MB. You can still connect and activate your own storage node right away.',
-  selfServiceSwitchToSystem: 'Switch to System Storage',
-  selfServiceSwitchToSystemMigrate: 'Switch & Migrate to System',
+    'System uploads are currently limited to 0 MB. You can still connect and activate your own BYO storage nodes right away.',
+  selfServiceInheritedHint:
+    'This Space shares the parent system pool. You can also connect your own BYO storage nodes and move objects selectively between pools.',
+  selfServiceSwitchToSystem: 'Set System Pool as Default',
+  selfServiceSwitchToSystemMigrate: 'Switch & Migrate All to System',
   selfServiceSwitching: 'Switching storage…',
-  selfServiceOwnNodesTitle: 'Own Storage Nodes',
+  spaceArchivedBannerTitle: 'Space is archived (read-only)',
+  spaceArchivedBannerBody:
+    'Modifications to nodes, quotas, or object migrations are disabled while a Space is archived. Existing files remain readable.',
+  spaceLockedBannerTitle: 'Space is temporarily locked',
+  spaceLockedBannerBody:
+    'A transfer or maintenance operation is currently in progress in Core. Write actions are disabled until the lock is released.',
+  poolsInventoryTitle: 'Available Storage Pools (Multi-Pool)',
+  poolsInventoryDesc:
+    'All storage pools usable in this scope including inherited parent pool, system storage, and own BYO nodes. Domain plugins automatically read files from their physical node.',
+  poolsNoEntries: 'No storage pools available.',
+  poolDefaultUploadTarget: 'Default Upload Target',
+  poolObjectsUnit: 'objects',
+  selfServiceOwnNodesTitle: 'Own BYO Storage Nodes',
   selfServiceOwnNodesDesc:
-    'Isolated BYO nodes visible exclusively to this scope. Credentials are encrypted inside the driver.',
-  selfServiceNoOwnNodes: 'No custom storage node configured yet.',
-  selfServiceActiveBadge: 'Active',
-  selfServiceActivateAction: 'Activate',
-  selfServiceActivateMigrateAction: 'Activate & Migrate',
+    'Isolated BYO nodes for this scope (multiple parallel nodes supported, e.g. hot storage & archive). Credentials are encrypted inside the driver.',
+  selfServiceNoOwnNodes: 'No custom BYO storage node configured yet.',
+  selfServiceActiveBadge: 'Default Upload',
+  selfServiceActivateAction: 'Set as Upload Target',
+  selfServiceActivateMigrateAction: 'Activate & Migrate All',
   selfServiceDeleteConfirm: 'Permanently remove this node?',
-  selfServiceWizardTitle: 'Connect Own Storage Node',
+  selfServiceWizardTitle: 'Connect Additional Own Storage Node',
   selfServiceWizardDesc:
     'Test the connection before saving. Secrets are never returned in plaintext after saving.',
   selfServiceNoDriversTitle: 'No Self-Service Storage Driver Available',
@@ -655,45 +780,108 @@ const EN: StorageWoerterbuch = {
     'No registered storage driver currently supports self-service storage nodes. Contact your system administrator if needed.',
   selfServiceDriverLabel: 'Storage Driver',
   selfServiceNodeLabelInput: 'Display Name',
-  selfServiceNodeLabelPlaceholder: 'e.g. My Cloudflare R2 Bucket',
+  selfServiceNodeLabelPlaceholder: 'e.g. Club Archive (Hetzner / Backblaze B2)',
   selfServiceTestConnection: 'Test Connection',
   selfServiceTesting: 'Testing connection…',
   selfServiceTestOk: 'Connection succeeded',
   selfServiceTestFailed: 'Connection failed',
-  selfServiceActivateAfterSave: 'Activate immediately after saving',
-  selfServiceMigrateOnActivate: 'Verify and migrate existing files to the new node',
+  selfServiceActivateAfterSave: 'Set immediately as default upload target after saving',
+  selfServiceMigrateOnActivate: 'Verify and migrate all existing files to the new node',
   selfServiceMigrateHint:
-    'Existing files are streamed, verified via statObject, and cleaned up on the source node after a safety delay.',
+    'Alternatively, keep the node passive and move selected videos or datasets below in the Object Explorer.',
   selfServiceSaveNode: 'Save Node',
   selfServiceSaveAndActivate: 'Save & Activate',
   selfServiceNodeSaved: 'Storage node saved.',
-  selfServiceNodeActivated: 'Active storage node updated.',
+  selfServiceNodeActivated: 'Default upload node updated.',
   selfServiceNodeMigrated: 'Storage node updated and existing files migrated with verification.',
   selfServiceNodeDeleted: 'Storage node removed.',
   selfServiceShowSecret: 'Show',
   selfServiceHideSecret: 'Hide',
-  clubTeamsTitle: 'Team Sub-Quotas',
-  clubTeamsDesc:
-    'Optional per-team ceilings inside the club storage pool. Without a dedicated limit, teams share the club pool.',
-  clubTeamsEmpty: 'There are currently no teams in this club.',
-  clubTeamsUnsupportedHint:
-    'Team sub-quotas require a SidelineOS-Core version with team quota support.',
-  clubTeamsColTeam: 'Team',
-  clubTeamsColStatus: 'Status',
-  clubTeamsColUsed: 'Used',
-  clubTeamsColSubQuota: 'Sub-Quota',
-  clubTeamsInheritedPool: 'Club Pool (No Limit)',
-  clubTeamsEditQuota: 'Edit Limit',
-  clubTeamsModePool: 'Club Pool',
-  clubTeamsModeDisabled: 'Disabled (0 MB)',
-  clubTeamsModeLimited: 'Custom Limit',
-  clubTeamsQuotaSaved: 'Team sub-quota saved.',
-  clubTeamsStatusActive: 'Active',
-  clubTeamsStatusArchived: 'Archived',
+  locationsTitle: 'Object Locations & Fine-Grained Migration',
+  locationsDesc:
+    'Overview of stored files and their physical nodes. Select individual files or entire plugin datasets (e.g., a game video) to move them without data loss to another pool.',
+  locationsEmpty: 'No tracked objects match the current filter.',
+  locationsSearchPlaceholder: 'Search object path, plugin, or entity URI…',
+  locationsAllPools: 'All Pools',
+  locationsAllPlugins: 'All Plugins',
+  locationsSelectEntity: 'Select dataset',
+  locationsSelectedCount: 'selected',
+  locationsMoveSelected: 'Move selection to pool',
+  locationsColObject: 'Object Path',
+  locationsColPluginEntity: 'Plugin & Dataset',
+  locationsColPoolNode: 'Physical Pool / Node',
+  locationsColSize: 'Size',
+  objectMigrationTitle: 'Move Selected Objects to Target Pool',
+  objectMigrationSubtitle:
+    'Files are copied with verification, their physical location is updated in the database, and source objects are cleaned up after the safety delay.',
+  objectMigrationSelectedLabel: 'Selection',
+  objectMigrationTargetPoolLabel: 'Target Storage Pool',
+  objectMigrationNoTargetPools: 'No other active target pool available.',
+  objectMigrationQuotaDeltaTitle: 'System Quota Impact',
+  objectMigrationQuotaFreeing: 'System quota freed by',
+  objectMigrationQuotaConsuming: 'Additional system quota used',
+  objectMigrationQuotaNeutral: 'No impact on central system quota.',
+  objectMigrationStart: 'Move Objects',
+  objectMigrationRunning: 'Moving & verifying…',
+  objectMigrationDoneTitle: 'Objects Moved Successfully',
+  childSpacesTitle: 'Child Space Sub-Quotas',
+  childSpacesDesc:
+    'Optional storage ceilings for direct child Spaces (e.g., departments, teams, units) that inherit this Space’s storage pool.',
+  childSpacesEmpty: 'This Space currently has no direct child Spaces.',
+  childSpacesUnsupportedHint:
+    'Child Space sub-quotas require SidelineOS-Core v0.3.0 with Space hierarchy support.',
+  childSpacesColSpace: 'Child Space',
+  childSpacesColStatus: 'Status',
+  childSpacesColUsed: 'Used',
+  childSpacesColSubQuota: 'Sub-Quota',
+  childSpacesInheritedPool: 'Parent Pool (No Limit)',
+  childSpacesEditQuota: 'Edit Limit',
+  childSpacesModePool: 'Parent Pool',
+  childSpacesModeDisabled: 'Disabled (0 MB)',
+  childSpacesModeLimited: 'Custom Limit',
+  childSpacesQuotaSaved: 'Sub-quota saved.',
+  childSpacesStatusActive: 'Active',
+  childSpacesStatusArchived: 'Archived',
+  childSpacesStatusLocked: 'Locked',
 };
 
 export function getWoerterbuch(locale: UnterstuetzteSprache): StorageWoerterbuch {
   return locale === 'en' ? EN : DE;
+}
+
+export function formatSpaceKind(kind: SpaceKind, locale: UnterstuetzteSprache = 'de'): string {
+  const mapDe: Record<SpaceKind, string> = {
+    club: 'Verein',
+    department: 'Abteilung',
+    team: 'Team',
+    unit: 'Unit',
+    event: 'Event',
+    group: 'Gruppe',
+    project: 'Projekt',
+  };
+  const mapEn: Record<SpaceKind, string> = {
+    club: 'Club',
+    department: 'Department',
+    team: 'Team',
+    unit: 'Unit',
+    event: 'Event',
+    group: 'Group',
+    project: 'Project',
+  };
+  return (locale === 'en' ? mapEn : mapDe)[kind] ?? kind;
+}
+
+export function formatPoolKind(
+  poolKind: StoragePoolKind,
+  locale: UnterstuetzteSprache = 'de'
+): string {
+  if (poolKind === 'inherited') {
+    return locale === 'en' ? 'Inherited Pool' : 'Geerbter Pool';
+  }
+  if (poolKind === 'byo') {
+    return locale === 'en' ? 'BYO Pool' : 'BYO-Pool';
+  }
+  return locale === 'en' ? 'System Pool' : 'System-Pool';
 }
 
 export function formatBytes(bytes: number, locale: UnterstuetzteSprache = 'de'): string {

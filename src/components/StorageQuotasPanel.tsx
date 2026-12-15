@@ -3,33 +3,39 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   Building2,
+  FolderTree,
+  HardDrive,
   RefreshCw,
   Scale,
   Search,
   SlidersHorizontal,
   User as UserIcon,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { formatBytes, getWoerterbuch } from '../i18n/woerterbuch';
+import { formatBytes, formatSpaceKind, getWoerterbuch } from '../i18n/woerterbuch';
 import { StorageApiError, type StorageApiClient } from '../services/apiClient';
 import {
   BYTES_PER_GIB,
   BYTES_PER_MIB,
   DEFAULT_QUOTA_BYTES,
-  DEFAULT_USER_QUOTA_BYTES,
 } from '../services/validation';
 import type {
-  ClubStorageOverviewDTO,
   DriverOverviewDTO,
+  LocationsListResponseDTO,
   QuotaUpdateInput,
+  SpaceStorageOverviewDTO,
+  StorageOwnerScopeType,
   StorageQuotaPolicyDTO,
   UserStorageOverviewDTO,
 } from '../types/storage';
 import { MigrationModal, type MigrationModalTarget } from './MigrationModal';
 import { QuotaModal, type QuotaModalTarget } from './QuotaModal';
+import { ScopeLocationsExplorer } from './ScopeLocationsExplorer';
 
-type ScopeTab = 'clubs' | 'users';
-type ClubQuotaFilter = 'all' | 'warning' | 'hard_limit' | 'no_limit';
+type ScopeTab = 'spaces' | 'users';
+type SpacePoolFilter = 'own' | 'all';
+type SpaceQuotaFilter = 'all' | 'warning' | 'hard_limit' | 'no_limit';
 type UserQuotaFilter = 'all' | 'disabled' | 'warning' | 'hard_limit' | 'unlimited';
 type PolicyUnit = 'MB' | 'GB';
 type UserPolicyMode = 'disabled' | 'limited' | 'unlimited';
@@ -38,6 +44,52 @@ function formatPolicyValue(bytes: number, unit: PolicyUnit): string {
   const divisor = unit === 'GB' ? BYTES_PER_GIB : BYTES_PER_MIB;
   const val = bytes / divisor;
   return Number.isInteger(val) ? String(val) : String(Number(val.toFixed(2)));
+}
+
+/**
+ * Sortiert Spaces tiefenorientiert (Parent -> Kinder) anhand von `parentSpaceId` und `depth` (0-3),
+ * sodass die 4-stufige Hierarchie in der Tabelle sauber erkennbar bleibt.
+ */
+function sortSpacesHierarchically(spaces: SpaceStorageOverviewDTO[]): SpaceStorageOverviewDTO[] {
+  const byId = new Map<string, SpaceStorageOverviewDTO>();
+  for (const s of spaces) byId.set(s.id, s);
+
+  const childrenMap = new Map<string, SpaceStorageOverviewDTO[]>();
+  const roots: SpaceStorageOverviewDTO[] = [];
+
+  for (const s of spaces) {
+    if (s.parentSpaceId && byId.has(s.parentSpaceId)) {
+      const list = childrenMap.get(s.parentSpaceId) ?? [];
+      list.push(s);
+      childrenMap.set(s.parentSpaceId, list);
+    } else {
+      roots.push(s);
+    }
+  }
+
+  const byName = (a: SpaceStorageOverviewDTO, b: SpaceStorageOverviewDTO) =>
+    a.name.localeCompare(b.name, 'de');
+
+  roots.sort(byName);
+  for (const list of childrenMap.values()) list.sort(byName);
+
+  const ordered: SpaceStorageOverviewDTO[] = [];
+  const visited = new Set<string>();
+  const walk = (node: SpaceStorageOverviewDTO) => {
+    if (visited.has(node.id)) return;
+    visited.add(node.id);
+    ordered.push(node);
+    const kids = childrenMap.get(node.id);
+    if (kids) {
+      for (const kid of kids) walk(kid);
+    }
+  };
+
+  for (const root of roots) walk(root);
+  for (const s of spaces) {
+    if (!visited.has(s.id)) ordered.push(s);
+  }
+  return ordered;
 }
 
 export interface StorageQuotasPanelProps {
@@ -53,11 +105,10 @@ export function StorageQuotasPanel({
 }: StorageQuotasPanelProps) {
   const t = getWoerterbuch(locale);
 
-  const [activeTab, setActiveTab] = useState<ScopeTab>('clubs');
+  const [activeTab, setActiveTab] = useState<ScopeTab>('spaces');
 
   const [policy, setPolicy] = useState<StorageQuotaPolicyDTO | null>(null);
-  const [userPolicy, setUserPolicy] = useState<StorageQuotaPolicyDTO | null>(null);
-  const [clubs, setClubs] = useState<ClubStorageOverviewDTO[]>([]);
+  const [spaces, setSpaces] = useState<SpaceStorageOverviewDTO[]>([]);
   const [users, setUsers] = useState<UserStorageOverviewDTO[]>([]);
   const [usersSupported, setUsersSupported] = useState(true);
   const [drivers, setDrivers] = useState<DriverOverviewDTO[]>([]);
@@ -65,7 +116,7 @@ export function StorageQuotasPanel({
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Globale Vereins-Standard-Quota-Leiste
+  // Globale Space-Standard-Quota-Leiste
   const [policyUnit, setPolicyUnit] = useState<PolicyUnit>('GB');
   const [policyExactBytes, setPolicyExactBytes] = useState<number>(DEFAULT_QUOTA_BYTES);
   const [policyValueInput, setPolicyValueInput] = useState<string>('25');
@@ -80,9 +131,10 @@ export function StorageQuotasPanel({
   const [userPolicySoftLimit, setUserPolicySoftLimit] = useState<string>('90');
   const [savingUserPolicy, setSavingUserPolicy] = useState(false);
 
-  // Filter & Suche (je Tab getrennt)
-  const [clubFilter, setClubFilter] = useState<ClubQuotaFilter>('all');
-  const [clubSearch, setClubSearch] = useState('');
+  // Filter & Suche
+  const [spacePoolFilter, setSpacePoolFilter] = useState<SpacePoolFilter>('all');
+  const [spaceFilter, setSpaceFilter] = useState<SpaceQuotaFilter>('all');
+  const [spaceSearch, setSpaceSearch] = useState('');
   const [userFilter, setUserFilter] = useState<UserQuotaFilter>('all');
   const [userSearch, setUserSearch] = useState('');
 
@@ -91,12 +143,19 @@ export function StorageQuotasPanel({
   const [applyingBulk, setApplyingBulk] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
-  // Gemeinsame Modals für Vereine & Benutzer
+  // Modals
   const [quotaModalTarget, setQuotaModalTarget] = useState<QuotaModalTarget | null>(null);
   const [migrateModalTarget, setMigrateModalTarget] = useState<MigrationModalTarget | null>(null);
+  const [inspectTarget, setInspectTarget] = useState<{
+    scopeType: StorageOwnerScopeType;
+    id: string;
+    label: string;
+    readOnly: boolean;
+  } | null>(null);
+  const [inspectData, setInspectData] = useState<LocationsListResponseDTO | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
 
   const syncUserPolicyControls = useCallback((nextPolicy: StorageQuotaPolicyDTO) => {
-    setUserPolicy(nextPolicy);
     setUserPolicySoftLimit(String(nextPolicy.defaultSoftLimitPercent));
     if (nextPolicy.defaultQuotaBytes === null) {
       setUserPolicyMode('unlimited');
@@ -114,11 +173,12 @@ export function StorageQuotasPanel({
   const loadAll = useCallback(async () => {
     setError(null);
     try {
-      const [policyRes, clubsRes, driversRes, usersRes] = await Promise.all([
-        api.getQuotaPolicy(),
-        api.listClubsStorage(),
-        api.listDrivers(),
-        api.listUsersStorage().catch((err) => {
+      const policyRes = await api.getQuotaPolicy();
+      const [spacesRes, driversRes, userPolicyRes, usersRes] = await Promise.all([
+        api.listSpaces(policyRes.explicitUnlimitedSpaceIds),
+        api.getDrivers(),
+        api.getUserQuotaPolicy().catch(() => null),
+        api.listUsers().catch((err) => {
           if (err instanceof StorageApiError && err.status === 501) {
             return { unsupported: true as const };
           }
@@ -126,37 +186,35 @@ export function StorageQuotasPanel({
         }),
       ]);
 
-      const explicitClubSet = new Set(policyRes.explicitUnlimitedClubIds ?? []);
-      const enrichedClubs = clubsRes.map((club) => ({
-        ...club,
-        explicitUnlimited:
-          club.quotaBytes === null &&
-          (Boolean(club.explicitUnlimited) || explicitClubSet.has(club.id)),
-      }));
-
       setPolicy(policyRes);
-      setClubs(enrichedClubs);
+      setSpaces(sortSpacesHierarchically(spacesRes));
       setDrivers(driversRes.drivers);
 
-      const effectiveClubDefault = policyRes.defaultQuotaBytes ?? DEFAULT_QUOTA_BYTES;
-      const initialUnit: PolicyUnit = effectiveClubDefault >= BYTES_PER_GIB ? 'GB' : 'MB';
+      const effectiveSpaceDefault = policyRes.defaultQuotaBytes ?? DEFAULT_QUOTA_BYTES;
+      const initialUnit: PolicyUnit = effectiveSpaceDefault >= BYTES_PER_GIB ? 'GB' : 'MB';
       setPolicyUnit(initialUnit);
-      setPolicyExactBytes(effectiveClubDefault);
-      setPolicyValueInput(formatPolicyValue(effectiveClubDefault, initialUnit));
+      setPolicyExactBytes(effectiveSpaceDefault);
+      setPolicyValueInput(formatPolicyValue(effectiveSpaceDefault, initialUnit));
       setPolicySoftLimit(String(policyRes.defaultSoftLimitPercent));
+
+      if (userPolicyRes) {
+        syncUserPolicyControls(userPolicyRes);
+      }
 
       if ('unsupported' in usersRes) {
         setUsersSupported(false);
         setUsers([]);
       } else {
         setUsersSupported(true);
-        setUsers(usersRes.users);
-        if (usersRes.defaultUserQuota) {
-          syncUserPolicyControls(usersRes.defaultUserQuota);
-        } else {
-          const fallbackPolicy = await api.getUserQuotaPolicy();
-          syncUserPolicyControls(fallbackPolicy);
-        }
+        const explicitUserSet = new Set(userPolicyRes?.explicitUnlimitedScopes ?? []);
+        setUsers(
+          usersRes.map((u) => ({
+            ...u,
+            explicitUnlimited:
+              u.quotaBytes === null &&
+              (Boolean(u.explicitUnlimited) || explicitUserSet.has(u.uuid)),
+          }))
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Laden der Quotas fehlgeschlagen.');
@@ -169,7 +227,44 @@ export function StorageQuotasPanel({
     void loadAll();
   }, [loadAll]);
 
-  const activeNodes = useMemo(
+  const loadInspectLocations = useCallback(
+    async (target: { scopeType: StorageOwnerScopeType; id: string }) => {
+      setInspectLoading(true);
+      try {
+        const res =
+          target.scopeType === 'user'
+            ? await api.listUserLocations(target.id, { limit: 500 })
+            : await api.listSpaceLocations(target.id, { limit: 500 });
+        setInspectData(res);
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : 'Objekt-Standorte konnten nicht geladen werden.'
+        );
+      } finally {
+        setInspectLoading(false);
+      }
+    },
+    [api]
+  );
+
+  const openInspectModal = (target: {
+    scopeType: StorageOwnerScopeType;
+    id: string;
+    label: string;
+    readOnly: boolean;
+  }) => {
+    setInspectTarget(target);
+    setInspectData(null);
+    void loadInspectLocations(target);
+  };
+
+  const spaceNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of spaces) map.set(s.id, s.name);
+    return map;
+  }, [spaces]);
+
+  const activeSystemNodes = useMemo(
     () =>
       drivers.flatMap((driver) =>
         driver.nodes
@@ -187,39 +282,50 @@ export function StorageQuotasPanel({
     [drivers]
   );
 
-  // ---- Club-Berechnungen ----
-  const unconfiguredClubs = useMemo(
-    () => clubs.filter((c) => c.quotaBytes === null && !c.explicitUnlimited),
-    [clubs]
+  // ---- Space-Berechnungen ----
+  const ownPoolSpaces = useMemo(
+    () => spaces.filter((s) => s.storageMode === 'own'),
+    [spaces]
   );
 
-  const clubFilterCounts = useMemo(
+  const unconfiguredOwnSpaces = useMemo(
+    () => ownPoolSpaces.filter((s) => s.quotaBytes === null && !s.explicitUnlimited),
+    [ownPoolSpaces]
+  );
+
+  const poolScopedSpaces = useMemo(
+    () => (spacePoolFilter === 'own' ? ownPoolSpaces : spaces),
+    [spacePoolFilter, ownPoolSpaces, spaces]
+  );
+
+  const spaceFilterCounts = useMemo(
     () => ({
-      all: clubs.length,
-      warning: clubs.filter((c) => c.softLimitErreicht && !c.hardLimitErreicht).length,
-      hard_limit: clubs.filter((c) => c.hardLimitErreicht).length,
-      no_limit: clubs.filter((c) => c.quotaBytes === null).length,
+      all: poolScopedSpaces.length,
+      warning: poolScopedSpaces.filter((s) => s.softLimitErreicht && !s.hardLimitErreicht).length,
+      hard_limit: poolScopedSpaces.filter((s) => s.hardLimitErreicht).length,
+      no_limit: poolScopedSpaces.filter((s) => s.quotaBytes === null).length,
     }),
-    [clubs]
+    [poolScopedSpaces]
   );
 
-  const filteredClubs = useMemo(() => {
-    const q = clubSearch.trim().toLowerCase();
-    return clubs.filter((club) => {
-      if (clubFilter === 'warning' && !(club.softLimitErreicht && !club.hardLimitErreicht)) {
+  const filteredSpaces = useMemo(() => {
+    const q = spaceSearch.trim().toLowerCase();
+    return poolScopedSpaces.filter((space) => {
+      if (spaceFilter === 'warning' && !(space.softLimitErreicht && !space.hardLimitErreicht)) {
         return false;
       }
-      if (clubFilter === 'hard_limit' && !club.hardLimitErreicht) return false;
-      if (clubFilter === 'no_limit' && club.quotaBytes !== null) return false;
+      if (spaceFilter === 'hard_limit' && !space.hardLimitErreicht) return false;
+      if (spaceFilter === 'no_limit' && space.quotaBytes !== null) return false;
       if (!q) return true;
       return (
-        club.name.toLowerCase().includes(q) ||
-        club.slug.toLowerCase().includes(q) ||
-        club.id.toLowerCase().includes(q) ||
-        (club.nodeId ?? '').toLowerCase().includes(q)
+        space.name.toLowerCase().includes(q) ||
+        space.slug.toLowerCase().includes(q) ||
+        space.id.toLowerCase().includes(q) ||
+        space.kind.toLowerCase().includes(q) ||
+        (space.nodeId ?? '').toLowerCase().includes(q)
       );
     });
-  }, [clubs, clubFilter, clubSearch]);
+  }, [poolScopedSpaces, spaceFilter, spaceSearch]);
 
   // ---- User-Berechnungen ----
   const userFilterCounts = useMemo(
@@ -259,7 +365,7 @@ export function StorageQuotasPanel({
     });
   }, [users, userFilter, userSearch]);
 
-  // ---- Club-Policy-Handler ----
+  // ---- Policy-Handler ----
   const handlePolicyUnitChange = (nextUnit: PolicyUnit) => {
     if (nextUnit === policyUnit) return;
     setPolicyUnit(nextUnit);
@@ -315,7 +421,6 @@ export function StorageQuotasPanel({
     }
   };
 
-  // ---- User-Policy-Handler ----
   const handleUserPolicyUnitChange = (nextUnit: PolicyUnit) => {
     if (nextUnit === userPolicyUnit) return;
     setUserPolicyUnit(nextUnit);
@@ -379,19 +484,19 @@ export function StorageQuotasPanel({
     }
   };
 
-  // ---- Club-Aktionen ----
+  // ---- Space-Aktionen ----
   const handleApplyDefaultsBulk = async () => {
     setApplyingBulk(true);
     setConfirmBulkApply(false);
     setError(null);
     setFeedback(null);
     try {
-      const targetIds = unconfiguredClubs.map((c) => c.id);
+      const targetIds = unconfiguredOwnSpaces.map((s) => s.id);
       const res = await api.applyDefaultQuota(targetIds);
       setFeedback(
         locale === 'en'
-          ? `Default quota (${formatBytes(res.defaultQuotaBytes, locale)}) applied to ${res.appliedClubIds.length} club(s).`
-          : `Standard-Quota (${formatBytes(res.defaultQuotaBytes, locale)}) auf ${res.appliedClubIds.length} Verein(e) angewendet.`
+          ? `Default quota (${formatBytes(res.defaultQuotaBytes, locale)}) applied to ${res.appliedSpaceIds.length} Space(s).`
+          : `Standard-Quota (${formatBytes(res.defaultQuotaBytes, locale)}) auf ${res.appliedSpaceIds.length} Space(s) angewendet.`
       );
       await loadAll();
       if (onContextRefresh) await onContextRefresh();
@@ -402,22 +507,22 @@ export function StorageQuotasPanel({
     }
   };
 
-  const handleApplyDefaultSingle = async (club: ClubStorageOverviewDTO) => {
+  const handleApplyDefaultSingle = async (space: SpaceStorageOverviewDTO) => {
     if (!policy) return;
-    const key = `club:${club.id}`;
+    const key = `space:${space.id}`;
     setBusyKey(key);
     setError(null);
     setFeedback(null);
     try {
-      await api.setClubQuota(club.id, {
+      await api.setSpaceQuota(space.id, {
         quotaBytes: policy.defaultQuotaBytes ?? DEFAULT_QUOTA_BYTES,
         softLimitPercent: policy.defaultSoftLimitPercent,
         explicitUnlimited: false,
       });
       setFeedback(
         locale === 'en'
-          ? `Applied default quota to ${club.name}.`
-          : `Standard-Quota für ${club.name} gesetzt.`
+          ? `Applied default quota to ${space.name}.`
+          : `Standard-Quota für ${space.name} gesetzt.`
       );
       await loadAll();
       if (onContextRefresh) await onContextRefresh();
@@ -428,17 +533,17 @@ export function StorageQuotasPanel({
     }
   };
 
-  const handleReconcileClub = async (club: ClubStorageOverviewDTO) => {
-    const key = `club:${club.id}`;
+  const handleReconcileSpace = async (space: SpaceStorageOverviewDTO) => {
+    const key = `space:${space.id}`;
     setBusyKey(key);
     setError(null);
     setFeedback(null);
     try {
-      const res = await api.reconcileClubUsage(club.id);
+      const res = await api.reconcileSpace(space.id);
       setFeedback(
         locale === 'en'
-          ? `Reconciled ${club.name}: ${res.objectsCounted} objects (${formatBytes(res.exactUsedBytes, locale)}) on ${res.qualifiedNodeId}.`
-          : `Verbrauchsabgleich für ${club.name}: ${res.objectsCounted} Objekte (${formatBytes(res.exactUsedBytes, locale)}) auf ${res.qualifiedNodeId}.`
+          ? `Reconciled ${space.name}: ${res.objectsCounted} system objects (${formatBytes(res.exactUsedBytes, locale)}), ${res.byoObjectsCounted} BYO objects (${formatBytes(res.byoUsedBytes, locale)}).`
+          : `Verbrauchsabgleich für ${space.name}: ${res.objectsCounted} System-Objekte (${formatBytes(res.exactUsedBytes, locale)}), ${res.byoObjectsCounted} BYO-Objekte (${formatBytes(res.byoUsedBytes, locale)}).`
       );
       await loadAll();
       if (onContextRefresh) await onContextRefresh();
@@ -456,11 +561,11 @@ export function StorageQuotasPanel({
     setError(null);
     setFeedback(null);
     try {
-      const res = await api.reconcileUserUsage(user.uuid);
+      const res = await api.reconcileUser(user.uuid);
       setFeedback(
         locale === 'en'
-          ? `Reconciled ${user.vollerName}: ${res.objectsCounted} objects (${formatBytes(res.exactUsedBytes, locale)}) on ${res.qualifiedNodeId}.`
-          : `Verbrauchsabgleich für ${user.vollerName}: ${res.objectsCounted} Objekte (${formatBytes(res.exactUsedBytes, locale)}) auf ${res.qualifiedNodeId}.`
+          ? `Reconciled ${user.vollerName}: ${res.objectsCounted} system objects (${formatBytes(res.exactUsedBytes, locale)}), ${res.byoObjectsCounted} BYO objects.`
+          : `Verbrauchsabgleich für ${user.vollerName}: ${res.objectsCounted} System-Objekte (${formatBytes(res.exactUsedBytes, locale)}), ${res.byoObjectsCounted} BYO-Objekte.`
       );
       await loadAll();
       if (onContextRefresh) await onContextRefresh();
@@ -493,14 +598,13 @@ export function StorageQuotasPanel({
     }
   };
 
-  // ---- Gemeinsamer Modal-Save ----
   const handleSaveQuotaModal = async (target: QuotaModalTarget, input: QuotaUpdateInput) => {
     setError(null);
     setFeedback(null);
     if (target.scopeType === 'user') {
       await api.setUserQuota(target.id, input);
     } else {
-      await api.setClubQuota(target.id, input);
+      await api.setSpaceQuota(target.id, input);
     }
     setFeedback(
       locale === 'en'
@@ -535,7 +639,7 @@ export function StorageQuotasPanel({
         </button>
       </div>
 
-      {/* Scope-Tabs: Vereine | Benutzer */}
+      {/* Scope-Tabs: Spaces | Benutzer */}
       <div
         role="tablist"
         aria-label={t.quotasTitle}
@@ -544,21 +648,21 @@ export function StorageQuotasPanel({
         <button
           type="button"
           role="tab"
-          aria-selected={activeTab === 'clubs'}
+          aria-selected={activeTab === 'spaces'}
           onClick={() => {
-            setActiveTab('clubs');
+            setActiveTab('spaces');
             setError(null);
             setFeedback(null);
           }}
           className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium whitespace-nowrap transition-colors ${
-            activeTab === 'clubs'
+            activeTab === 'spaces'
               ? 'border-sl-accent text-sl-heading'
               : 'border-transparent text-sl-muted hover:text-sl-heading'
           }`}
         >
           <Building2 className="h-4 w-4" />
-          <span>{t.tabClubs}</span>
-          <span className="font-mono text-xs tabular-nums text-sl-subtle">{clubs.length}</span>
+          <span>{t.tabSpaces}</span>
+          <span className="font-mono text-xs tabular-nums text-sl-subtle">{spaces.length}</span>
         </button>
 
         <button
@@ -600,10 +704,10 @@ export function StorageQuotasPanel({
         </div>
       )}
 
-      {/* ==================== TAB 1: VEREINE ==================== */}
-      {activeTab === 'clubs' && (
+      {/* ==================== TAB 1: SPACES (HIERARCHISCH) ==================== */}
+      {activeTab === 'spaces' && (
         <>
-          {/* Globale Vereins-Standard-Quota-Leiste */}
+          {/* Globale Space-Standard-Quota-Leiste */}
           <form
             onSubmit={handleSavePolicy}
             className="rounded-sl-lg border border-sl-border bg-sl-surface px-6 py-5 shadow-sl-surface"
@@ -684,8 +788,8 @@ export function StorageQuotasPanel({
             </div>
           </form>
 
-          {/* Hinweisbanner bei unkonfigurierten Vereinen */}
-          {unconfiguredClubs.length > 0 && (
+          {/* Hinweisbanner bei unkonfigurierten Spaces mit eigenem Pool */}
+          {unconfiguredOwnSpaces.length > 0 && (
             <section className="flex flex-wrap items-center justify-between gap-4 rounded-sl-lg border border-sl-border-strong bg-sl-elevated px-6 py-4">
               <div className="flex items-start gap-3">
                 <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-sl-warning-text" />
@@ -695,7 +799,7 @@ export function StorageQuotasPanel({
                   </h3>
                   <p className="mt-0.5 text-xs text-sl-muted">
                     <span className="font-mono font-semibold tabular-nums text-sl-warning-text">
-                      {unconfiguredClubs.length}
+                      {unconfiguredOwnSpaces.length}
                     </span>{' '}
                     {t.unconfiguredBannerBody}
                   </p>
@@ -730,69 +834,106 @@ export function StorageQuotasPanel({
                     className="rounded-sl-md bg-sl-accent px-4 py-2 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover disabled:opacity-50"
                   >
                     {locale === 'en'
-                      ? `Apply Default Quota to ${unconfiguredClubs.length} Club(s)`
-                      : `Standard-Quota auf ${unconfiguredClubs.length} Vereine anwenden`}
+                      ? `Apply Default Quota to ${unconfiguredOwnSpaces.length} Space(s)`
+                      : `Standard-Quota auf ${unconfiguredOwnSpaces.length} Space(s) anwenden`}
                   </button>
                 )}
               </div>
             </section>
           )}
 
-          {/* Vereins-Quota-Tabelle */}
+          {/* Hierarchische Space-Quota-Tabelle */}
           <section className="rounded-sl-lg border border-sl-border bg-sl-surface shadow-sl-surface">
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-sl-border px-6 py-4">
-              <div className="flex flex-wrap items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas p-1">
-                {(
-                  [
-                    { id: 'all', label: t.filterAll, count: clubFilterCounts.all },
-                    { id: 'warning', label: t.filterWarning, count: clubFilterCounts.warning },
-                    { id: 'hard_limit', label: t.filterHardLimit, count: clubFilterCounts.hard_limit },
-                    { id: 'no_limit', label: t.filterNoLimit, count: clubFilterCounts.no_limit },
-                  ] as const
-                ).map((tab) => {
-                  const active = clubFilter === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setClubFilter(tab.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-sl-sm px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                        active
-                          ? 'bg-sl-elevated text-sl-heading'
-                          : 'text-sl-muted hover:text-sl-heading'
-                      }`}
-                    >
-                      <span>{tab.label}</span>
-                      <span className="font-mono text-[11px] tabular-nums text-sl-subtle">
-                        {tab.count}
-                      </span>
-                    </button>
-                  );
-                })}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-sl-border px-6 py-4">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Segmentierter Filter: Nur eigene Pools | Alle Spaces */}
+                <div className="flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas p-1">
+                  <button
+                    type="button"
+                    onClick={() => setSpacePoolFilter('own')}
+                    className={`inline-flex items-center gap-1.5 rounded-sl-sm px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                      spacePoolFilter === 'own'
+                        ? 'bg-sl-accent text-sl-accent-contrast'
+                        : 'text-sl-muted hover:text-sl-heading'
+                    }`}
+                  >
+                    <span>{t.poolFilterOwnOnly}</span>
+                    <span className="font-mono text-[11px] tabular-nums opacity-80">
+                      {ownPoolSpaces.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSpacePoolFilter('all')}
+                    className={`inline-flex items-center gap-1.5 rounded-sl-sm px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                      spacePoolFilter === 'all'
+                        ? 'bg-sl-accent text-sl-accent-contrast'
+                        : 'text-sl-muted hover:text-sl-heading'
+                    }`}
+                  >
+                    <FolderTree className="h-3.5 w-3.5" />
+                    <span>{t.poolFilterAllSpaces}</span>
+                    <span className="font-mono text-[11px] tabular-nums opacity-80">
+                      {spaces.length}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Status-Filter */}
+                <div className="flex flex-wrap items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas p-1">
+                  {(
+                    [
+                      { id: 'all', label: t.filterAll, count: spaceFilterCounts.all },
+                      { id: 'warning', label: t.filterWarning, count: spaceFilterCounts.warning },
+                      { id: 'hard_limit', label: t.filterHardLimit, count: spaceFilterCounts.hard_limit },
+                      { id: 'no_limit', label: t.filterNoLimit, count: spaceFilterCounts.no_limit },
+                    ] as const
+                  ).map((tab) => {
+                    const active = spaceFilter === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setSpaceFilter(tab.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-sl-sm px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                          active
+                            ? 'bg-sl-elevated text-sl-heading'
+                            : 'text-sl-muted hover:text-sl-heading'
+                        }`}
+                      >
+                        <span>{tab.label}</span>
+                        <span className="font-mono text-[11px] tabular-nums text-sl-subtle">
+                          {tab.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="relative w-full sm:w-64">
                 <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-sl-subtle" />
                 <input
                   type="search"
-                  value={clubSearch}
-                  onChange={(e) => setClubSearch(e.target.value)}
-                  placeholder={t.searchClubsPlaceholder}
+                  value={spaceSearch}
+                  onChange={(e) => setSpaceSearch(e.target.value)}
+                  placeholder={t.searchSpacesPlaceholder}
                   className="w-full rounded-sl-md border border-sl-border bg-sl-canvas py-2 pr-3 pl-9 text-xs text-sl-heading placeholder:text-sl-subtle focus:border-sl-accent focus:outline-none"
                 />
               </div>
             </div>
 
-            {loading && clubs.length === 0 ? (
+            {loading && spaces.length === 0 ? (
               <div className="px-6 py-8 text-sm text-sl-muted">{t.loading}</div>
-            ) : filteredClubs.length === 0 ? (
-              <div className="px-6 py-8 text-sm text-sl-muted">{t.noClubsMatch}</div>
+            ) : filteredSpaces.length === 0 ? (
+              <div className="px-6 py-8 text-sm text-sl-muted">{t.noSpacesMatch}</div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-sm">
                   <thead>
                     <tr className="border-b border-sl-border text-xs font-medium text-sl-muted">
-                      <th className="px-6 py-3 font-medium">{t.colClubName}</th>
+                      <th className="px-6 py-3 font-medium">{t.colSpaceName}</th>
+                      <th className="px-4 py-3 font-medium">{t.colPoolMode}</th>
                       <th className="px-4 py-3 font-medium">{t.colNode}</th>
                       <th className="px-4 py-3 text-right font-medium">{t.colUsage}</th>
                       <th className="px-4 py-3 font-medium">{t.colQuota}</th>
@@ -801,67 +942,115 @@ export function StorageQuotasPanel({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-sl-border">
-                    {filteredClubs.map((club) => {
+                    {filteredSpaces.map((space) => {
+                      const isOwnPool = space.storageMode === 'own';
                       const hasFiniteQuota =
-                        typeof club.quotaBytes === 'number' && Number.isFinite(club.quotaBytes);
-                      const isUnconfigured = !hasFiniteQuota && !club.explicitUnlimited;
-                      const isUnlimited = !hasFiniteQuota && Boolean(club.explicitUnlimited);
+                        typeof space.quotaBytes === 'number' && Number.isFinite(space.quotaBytes);
+                      const isUnconfigured = isOwnPool && !hasFiniteQuota && !space.explicitUnlimited;
+                      const isUnlimited = !hasFiniteQuota && Boolean(space.explicitUnlimited);
+                      const isReadOnlySpace = space.status !== 'ACTIVE';
+
                       const pct =
-                        typeof club.auslastungProzent === 'number' &&
-                        Number.isFinite(club.auslastungProzent)
-                          ? Math.max(0, club.auslastungProzent)
-                          : hasFiniteQuota && club.quotaBytes! > 0
-                            ? (club.usedBytes / club.quotaBytes!) * 100
+                        typeof space.auslastungProzent === 'number' &&
+                        Number.isFinite(space.auslastungProzent)
+                          ? Math.max(0, space.auslastungProzent)
+                          : hasFiniteQuota && space.quotaBytes! > 0
+                            ? (space.usedBytes / space.quotaBytes!) * 100
                             : null;
                       const barWidth =
                         pct !== null && Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0;
 
-                      const stateInfo = club.hardLimitErreicht
-                        ? { label: t.stateHardLimit, cls: 'text-sl-danger-text' }
-                        : club.softLimitErreicht
-                          ? { label: t.stateWarning, cls: 'text-sl-warning-text' }
-                          : isUnconfigured
-                            ? { label: t.stateUnconfigured, cls: 'text-sl-warning-text' }
-                            : isUnlimited
-                              ? { label: t.stateUnlimited, cls: 'text-sl-muted' }
-                              : { label: t.stateNormal, cls: 'text-sl-success-text' };
+                      const stateInfo =
+                        space.status === 'ARCHIVED'
+                          ? { label: t.stateArchived, cls: 'text-sl-subtle' }
+                          : space.status === 'LOCKED'
+                            ? { label: t.stateLocked, cls: 'text-sl-warning-text' }
+                            : space.quotaBytes === 0
+                              ? { label: t.stateDisabled, cls: 'text-sl-warning-text' }
+                              : space.hardLimitErreicht
+                                ? { label: t.stateHardLimit, cls: 'text-sl-danger-text' }
+                                : space.softLimitErreicht
+                                  ? { label: t.stateWarning, cls: 'text-sl-warning-text' }
+                                  : isUnconfigured
+                                    ? { label: t.stateUnconfigured, cls: 'text-sl-warning-text' }
+                                    : isUnlimited
+                                      ? { label: t.stateUnlimited, cls: 'text-sl-muted' }
+                                      : { label: t.stateNormal, cls: 'text-sl-success-text' };
 
-                      const barColor = club.hardLimitErreicht
+                      const barColor = space.hardLimitErreicht
                         ? 'bg-sl-danger'
-                        : club.softLimitErreicht
+                        : space.softLimitErreicht
                           ? 'bg-sl-accent'
                           : 'bg-sl-success';
 
-                      const isBusy = busyKey === `club:${club.id}`;
+                      const isBusy = busyKey === `space:${space.id}`;
+                      const indentPx = spacePoolFilter === 'all' ? space.depth * 20 : 0;
+                      const inheritedName = space.inheritedPoolSpaceId
+                        ? spaceNameById.get(space.inheritedPoolSpaceId) ?? space.inheritedPoolSpaceId
+                        : null;
 
                       return (
-                        <tr
-                          key={club.id}
-                          className="transition-colors hover:bg-sl-hover/40"
-                        >
+                        <tr key={space.id} className="transition-colors hover:bg-sl-hover/40">
                           <td className="px-6 py-3.5 align-middle">
-                            <div className="font-medium text-sl-heading">{club.name}</div>
-                            <div className="mt-0.5 font-mono text-xs text-sl-subtle">{club.slug}</div>
+                            <div
+                              className="flex items-start gap-2"
+                              style={indentPx > 0 ? { paddingLeft: `${indentPx}px` } : undefined}
+                            >
+                              {indentPx > 0 && (
+                                <span
+                                  aria-hidden="true"
+                                  className="mt-1 font-mono text-xs text-sl-subtle"
+                                >
+                                  └
+                                </span>
+                              )}
+                              <div className="min-w-0">
+                                <div className="font-medium text-sl-heading">{space.name}</div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-sl-subtle">
+                                  <span>{formatSpaceKind(space.kind, locale)}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono">{space.slug}</span>
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3.5 align-middle text-xs whitespace-nowrap">
+                            {isOwnPool ? (
+                              <span className="font-medium text-sl-primary">{t.poolModeOwn}</span>
+                            ) : (
+                              <div>
+                                <div className="text-sl-muted">{t.poolModeInherit}</div>
+                                {inheritedName && (
+                                  <div className="mt-0.5 max-w-[160px] truncate text-[11px] text-sl-subtle">
+                                    {inheritedName}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </td>
 
                           <td className="px-4 py-3.5 align-middle font-mono text-xs text-sl-muted whitespace-nowrap">
-                            {club.nodeId}
+                            <div>{space.nodeId}</div>
+                            {space.istByoNode && (
+                              <div className="mt-0.5 text-[11px] text-sl-accent">BYO</div>
+                            )}
                           </td>
 
                           <td className="px-4 py-3.5 text-right align-middle font-mono text-xs tabular-nums text-sl-heading whitespace-nowrap">
-                            {formatBytes(club.usedBytes, locale)}
+                            {formatBytes(space.usedBytes, locale)}
                           </td>
 
-                          <td className="min-w-[190px] px-4 py-3.5 align-middle">
-                            {hasFiniteQuota ? (
+                          <td className="min-w-[180px] px-4 py-3.5 align-middle">
+                            {hasFiniteQuota && space.quotaBytes! > 0 ? (
                               <div className="space-y-1.5">
                                 <div className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums">
                                   <span className="text-sl-primary">
-                                    {formatBytes(club.quotaBytes!, locale)}
+                                    {formatBytes(space.quotaBytes!, locale)}
                                   </span>
                                   <span className="text-sl-muted">
                                     {pct !== null ? `${pct.toFixed(1)} %` : '—'} · Soft{' '}
-                                    {club.softLimitPercent}%
+                                    {space.softLimitPercent}%
                                   </span>
                                 </div>
                                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-sl-canvas">
@@ -871,9 +1060,17 @@ export function StorageQuotasPanel({
                                   />
                                 </div>
                               </div>
+                            ) : space.quotaBytes === 0 ? (
+                              <span className="font-mono text-xs text-sl-warning-text">
+                                {t.stateDisabled}
+                              </span>
                             ) : (
                               <span className="font-mono text-xs text-sl-subtle">
-                                {isUnlimited ? t.stateUnlimited : 'NULL'}
+                                {isUnlimited
+                                  ? t.stateUnlimited
+                                  : isOwnPool
+                                    ? 'NULL'
+                                    : t.childSpacesInheritedPool}
                               </span>
                             )}
                           </td>
@@ -886,10 +1083,10 @@ export function StorageQuotasPanel({
 
                           <td className="px-6 py-3.5 text-right align-middle">
                             <div className="inline-flex items-center justify-end gap-1.5">
-                              {isUnconfigured && (
+                              {isUnconfigured && !isReadOnlySpace && (
                                 <button
                                   type="button"
-                                  onClick={() => void handleApplyDefaultSingle(club)}
+                                  onClick={() => void handleApplyDefaultSingle(space)}
                                   disabled={isBusy}
                                   className="rounded-sl-md bg-sl-accent px-2.5 py-1.5 text-xs font-semibold text-sl-accent-contrast whitespace-nowrap transition-colors hover:bg-sl-accent-hover disabled:opacity-50"
                                 >
@@ -901,19 +1098,20 @@ export function StorageQuotasPanel({
                                 type="button"
                                 onClick={() =>
                                   setQuotaModalTarget({
-                                    scopeType: 'club',
-                                    id: club.id,
-                                    label: club.name,
-                                    subtitle: club.slug,
-                                    nodeId: club.nodeId,
-                                    quotaBytes: club.quotaBytes,
-                                    usedBytes: club.usedBytes,
-                                    softLimitPercent: club.softLimitPercent,
-                                    explicitUnlimited: club.explicitUnlimited,
+                                    scopeType: 'space',
+                                    id: space.id,
+                                    label: space.name,
+                                    subtitle: `${formatSpaceKind(space.kind, locale)} · ${space.slug}`,
+                                    nodeId: space.nodeId,
+                                    quotaBytes: space.quotaBytes,
+                                    usedBytes: space.usedBytes,
+                                    softLimitPercent: space.softLimitPercent,
+                                    explicitUnlimited: space.explicitUnlimited,
+                                    allowZero: !isOwnPool,
                                   })
                                 }
-                                disabled={isBusy}
-                                className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-50"
+                                disabled={isBusy || isReadOnlySpace}
+                                className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
                               >
                                 <SlidersHorizontal className="h-3.5 w-3.5" />
                                 <span>{t.actionQuota}</span>
@@ -921,9 +1119,9 @@ export function StorageQuotasPanel({
 
                               <button
                                 type="button"
-                                onClick={() => void handleReconcileClub(club)}
+                                onClick={() => void handleReconcileSpace(space)}
                                 disabled={isBusy}
-                                className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-50"
+                                className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
                               >
                                 <Scale className="h-3.5 w-3.5" />
                                 <span>{isBusy ? t.reconciling : t.actionReconcile}</span>
@@ -932,16 +1130,33 @@ export function StorageQuotasPanel({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setMigrateModalTarget({
-                                    scopeType: 'club',
-                                    id: club.id,
-                                    label: club.name,
-                                    nodeId: club.nodeId,
-                                    usedBytes: club.usedBytes,
+                                  openInspectModal({
+                                    scopeType: 'space',
+                                    id: space.id,
+                                    label: space.name,
+                                    readOnly: isReadOnlySpace,
                                   })
                                 }
                                 disabled={isBusy}
-                                className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-50"
+                                className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
+                              >
+                                <HardDrive className="h-3.5 w-3.5" />
+                                <span>{t.actionObjects}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setMigrateModalTarget({
+                                    scopeType: 'space',
+                                    id: space.id,
+                                    label: space.name,
+                                    nodeId: space.nodeId,
+                                    usedBytes: space.usedBytes,
+                                  })
+                                }
+                                disabled={isBusy || isReadOnlySpace}
+                                className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
                               >
                                 <ArrowRightLeft className="h-3.5 w-3.5" />
                                 <span>{t.actionMigrate}</span>
@@ -968,7 +1183,6 @@ export function StorageQuotasPanel({
             </section>
           ) : (
             <>
-              {/* Globale Benutzer-Standard-Quota-Leiste */}
               <form
                 onSubmit={handleSaveUserPolicy}
                 className="rounded-sl-lg border border-sl-border bg-sl-surface px-6 py-5 shadow-sl-surface"
@@ -1075,7 +1289,6 @@ export function StorageQuotasPanel({
                 </div>
               </form>
 
-              {/* Benutzer-Speicherpool-Tabelle */}
               <section className="rounded-sl-lg border border-sl-border bg-sl-surface shadow-sl-surface">
                 <div className="flex flex-wrap items-center justify-between gap-4 border-b border-sl-border px-6 py-4">
                   <div className="flex flex-wrap items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas p-1">
@@ -1084,16 +1297,8 @@ export function StorageQuotasPanel({
                         { id: 'all', label: t.filterAll, count: userFilterCounts.all },
                         { id: 'disabled', label: t.filterDisabled, count: userFilterCounts.disabled },
                         { id: 'warning', label: t.filterWarning, count: userFilterCounts.warning },
-                        {
-                          id: 'hard_limit',
-                          label: t.filterHardLimit,
-                          count: userFilterCounts.hard_limit,
-                        },
-                        {
-                          id: 'unlimited',
-                          label: t.filterUnlimited,
-                          count: userFilterCounts.unlimited,
-                        },
+                        { id: 'hard_limit', label: t.filterHardLimit, count: userFilterCounts.hard_limit },
+                        { id: 'unlimited', label: t.filterUnlimited, count: userFilterCounts.unlimited },
                       ] as const
                     ).map((tab) => {
                       const active = userFilter === tab.id;
@@ -1150,25 +1355,27 @@ export function StorageQuotasPanel({
                         {filteredUsers.map((user) => {
                           const isDisabled = user.quotaBytes === 0;
                           const isUnlimited = user.quotaBytes === null;
-                          const hasPositiveQuota =
-                            typeof user.quotaBytes === 'number' &&
-                            Number.isFinite(user.quotaBytes) &&
-                            user.quotaBytes > 0;
-
+                          const hasFinitePositive =
+                            typeof user.quotaBytes === 'number' && user.quotaBytes > 0;
                           const pct =
-                            typeof user.auslastungProzent === 'number' &&
-                            Number.isFinite(user.auslastungProzent)
-                              ? Math.max(0, user.auslastungProzent)
-                              : hasPositiveQuota
-                                ? (user.usedBytes / user.quotaBytes!) * 100
-                                : null;
+                            hasFinitePositive && user.quotaBytes
+                              ? typeof user.auslastungProzent === 'number' &&
+                                Number.isFinite(user.auslastungProzent)
+                                ? Math.max(0, user.auslastungProzent)
+                                : (user.usedBytes / user.quotaBytes) * 100
+                              : null;
                           const barWidth =
                             pct !== null && Number.isFinite(pct)
                               ? Math.min(100, Math.max(0, pct))
                               : 0;
+                          const barColor = user.hardLimitErreicht
+                            ? 'bg-sl-danger'
+                            : user.softLimitErreicht
+                              ? 'bg-sl-accent'
+                              : 'bg-sl-success';
 
                           const stateInfo = isDisabled
-                            ? { label: t.stateDisabled, cls: 'text-sl-subtle' }
+                            ? { label: t.stateDisabled, cls: 'text-sl-muted' }
                             : user.hardLimitErreicht
                               ? { label: t.stateHardLimit, cls: 'text-sl-danger-text' }
                               : user.softLimitErreicht
@@ -1177,56 +1384,44 @@ export function StorageQuotasPanel({
                                   ? { label: t.stateUnlimited, cls: 'text-sl-muted' }
                                   : { label: t.stateNormal, cls: 'text-sl-success-text' };
 
-                          const barColor = user.hardLimitErreicht
-                            ? 'bg-sl-danger'
-                            : user.softLimitErreicht
-                              ? 'bg-sl-accent'
-                              : 'bg-sl-success';
-
                           const isBusy = busyKey === `user:${user.uuid}`;
-                          const nodeInActiveList = activeNodes.some(
-                            (n) => n.qualifiedNodeId === user.nodeId
-                          );
 
                           return (
-                            <tr
-                              key={user.uuid}
-                              className="transition-colors hover:bg-sl-hover/40"
-                            >
+                            <tr key={user.uuid} className="transition-colors hover:bg-sl-hover/40">
                               <td className="px-6 py-3.5 align-middle">
-                                <div className="font-medium text-sl-heading">
-                                  {user.vollerName || user.benutzername}
-                                </div>
+                                <div className="font-medium text-sl-heading">{user.vollerName}</div>
                                 <div className="mt-0.5 font-mono text-xs text-sl-subtle">
-                                  @{user.benutzername} · {user.uuid.slice(0, 8)}…
+                                  @{user.benutzername}
                                 </div>
                               </td>
 
-                              <td className="px-4 py-3.5 align-middle whitespace-nowrap">
-                                {activeNodes.length > 0 ? (
+                              <td className="px-4 py-3.5 align-middle">
+                                {activeSystemNodes.length > 1 && !user.istByoNode ? (
                                   <select
-                                    aria-label={`${t.colNode} ${user.benutzername}`}
+                                    aria-label={`${t.colNode} ${user.vollerName}`}
                                     value={user.nodeId}
                                     disabled={isBusy}
-                                    onChange={(e) => void handleAssignUserNode(user, e.target.value)}
-                                    className="rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 font-mono text-xs text-sl-primary focus:border-sl-accent focus:outline-none disabled:opacity-50"
+                                    onChange={(e) =>
+                                      void handleAssignUserNode(user, e.target.value)
+                                    }
+                                    className="rounded-sl-sm border border-sl-border bg-sl-canvas px-2 py-1 font-mono text-xs text-sl-primary focus:border-sl-accent focus:outline-none"
                                   >
-                                    {!nodeInActiveList && (
-                                      <option value={user.nodeId}>{user.nodeId}</option>
-                                    )}
-                                    {activeNodes.map((node) => (
-                                      <option
-                                        key={node.qualifiedNodeId}
-                                        value={node.qualifiedNodeId}
-                                      >
-                                        {node.qualifiedNodeId}
+                                    {!activeSystemNodes.some(
+                                      (n) => n.qualifiedNodeId === user.nodeId
+                                    ) && <option value={user.nodeId}>{user.nodeId}</option>}
+                                    {activeSystemNodes.map((n) => (
+                                      <option key={n.qualifiedNodeId} value={n.qualifiedNodeId}>
+                                        {n.qualifiedNodeId}
                                       </option>
                                     ))}
                                   </select>
                                 ) : (
-                                  <span className="font-mono text-xs text-sl-muted">
-                                    {user.nodeId}
-                                  </span>
+                                  <div className="font-mono text-xs text-sl-muted whitespace-nowrap">
+                                    <div>{user.nodeId}</div>
+                                    {user.istByoNode && (
+                                      <div className="mt-0.5 text-[11px] text-sl-accent">BYO</div>
+                                    )}
+                                  </div>
                                 )}
                               </td>
 
@@ -1234,8 +1429,8 @@ export function StorageQuotasPanel({
                                 {formatBytes(user.usedBytes, locale)}
                               </td>
 
-                              <td className="min-w-[190px] px-4 py-3.5 align-middle">
-                                {hasPositiveQuota ? (
+                              <td className="min-w-[180px] px-4 py-3.5 align-middle">
+                                {hasFinitePositive ? (
                                   <div className="space-y-1.5">
                                     <div className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums">
                                       <span className="text-sl-primary">
@@ -1255,7 +1450,7 @@ export function StorageQuotasPanel({
                                   </div>
                                 ) : (
                                   <span className="font-mono text-xs text-sl-subtle">
-                                    {isDisabled ? '0 MB' : t.stateUnlimited}
+                                    {isDisabled ? t.stateDisabled : t.stateUnlimited}
                                   </span>
                                 )}
                               </td>
@@ -1274,17 +1469,18 @@ export function StorageQuotasPanel({
                                       setQuotaModalTarget({
                                         scopeType: 'user',
                                         id: user.uuid,
-                                        label: user.vollerName || user.benutzername,
+                                        label: user.vollerName,
                                         subtitle: `@${user.benutzername}`,
                                         nodeId: user.nodeId,
                                         quotaBytes: user.quotaBytes,
                                         usedBytes: user.usedBytes,
                                         softLimitPercent: user.softLimitPercent,
                                         explicitUnlimited: user.explicitUnlimited,
+                                        allowZero: true,
                                       })
                                     }
                                     disabled={isBusy}
-                                    className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-50"
+                                    className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
                                   >
                                     <SlidersHorizontal className="h-3.5 w-3.5" />
                                     <span>{t.actionQuota}</span>
@@ -1294,7 +1490,7 @@ export function StorageQuotasPanel({
                                     type="button"
                                     onClick={() => void handleReconcileUser(user)}
                                     disabled={isBusy}
-                                    className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-50"
+                                    className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
                                   >
                                     <Scale className="h-3.5 w-3.5" />
                                     <span>{isBusy ? t.reconciling : t.actionReconcile}</span>
@@ -1303,16 +1499,33 @@ export function StorageQuotasPanel({
                                   <button
                                     type="button"
                                     onClick={() =>
+                                      openInspectModal({
+                                        scopeType: 'user',
+                                        id: user.uuid,
+                                        label: user.vollerName,
+                                        readOnly: false,
+                                      })
+                                    }
+                                    disabled={isBusy}
+                                    className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
+                                  >
+                                    <HardDrive className="h-3.5 w-3.5" />
+                                    <span>{t.actionObjects}</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
                                       setMigrateModalTarget({
                                         scopeType: 'user',
                                         id: user.uuid,
-                                        label: `${user.vollerName || user.benutzername} (@${user.benutzername})`,
+                                        label: user.vollerName,
                                         nodeId: user.nodeId,
                                         usedBytes: user.usedBytes,
                                       })
                                     }
                                     disabled={isBusy}
-                                    className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-50"
+                                    className="inline-flex items-center gap-1 rounded-sl-md border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-primary whitespace-nowrap transition-colors hover:border-sl-border-strong hover:text-sl-heading disabled:opacity-45"
                                   >
                                     <ArrowRightLeft className="h-3.5 w-3.5" />
                                     <span>{t.actionMigrate}</span>
@@ -1332,43 +1545,98 @@ export function StorageQuotasPanel({
         </>
       )}
 
-      {/* Gemeinsames Quota-Modal (Vereine & Benutzer) */}
+      {/* Quota Modal */}
       {quotaModalTarget && (
         <QuotaModal
           target={quotaModalTarget}
-          defaultQuotaBytes={
-            quotaModalTarget.scopeType === 'user'
-              ? userPolicy?.defaultQuotaBytes ?? DEFAULT_USER_QUOTA_BYTES
-              : policy?.defaultQuotaBytes ?? DEFAULT_QUOTA_BYTES
-          }
-          defaultSoftLimitPercent={
-            quotaModalTarget.scopeType === 'user'
-              ? userPolicy?.defaultSoftLimitPercent ?? 90
-              : policy?.defaultSoftLimitPercent ?? 90
-          }
+          defaultQuotaBytes={policy?.defaultQuotaBytes ?? DEFAULT_QUOTA_BYTES}
+          defaultSoftLimitPercent={policy?.defaultSoftLimitPercent ?? 90}
           locale={locale}
           onClose={() => setQuotaModalTarget(null)}
           onSave={(input) => handleSaveQuotaModal(quotaModalTarget, input)}
         />
       )}
 
-      {/* Gemeinsames Migrations-Modal (Vereine & Benutzer) */}
+      {/* Full Pool Migration Modal */}
       {migrateModalTarget && (
         <MigrationModal
           target={migrateModalTarget}
           drivers={drivers}
           locale={locale}
-          onClose={() => setMigrateModalTarget(null)}
-          onMigrate={async (params) => {
-            const res =
-              migrateModalTarget.scopeType === 'user'
-                ? await api.migrateUser(migrateModalTarget.id, params)
-                : await api.migrateClub(migrateModalTarget.id, params);
-            await loadAll();
-            if (onContextRefresh) await onContextRefresh();
-            return res;
+          onClose={() => {
+            setMigrateModalTarget(null);
+            void loadAll();
+            if (onContextRefresh) void onContextRefresh();
           }}
+          onMigrate={({ targetQualifiedNodeId, cleanupDelayMinutes }) =>
+            migrateModalTarget.scopeType === 'user'
+              ? api.migrateUserNode(
+                  migrateModalTarget.id,
+                  targetQualifiedNodeId,
+                  cleanupDelayMinutes
+                )
+              : api.migrateSpaceNode(
+                  migrateModalTarget.id,
+                  targetQualifiedNodeId,
+                  cleanupDelayMinutes
+                )
+          }
         />
+      )}
+
+      {/* Object Locations & Fine-Grained Migration Modal (Sysadmin) */}
+      {inspectTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-sl-overlay p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="inspect-locations-title"
+        >
+          <div className="flex max-h-[85vh] w-full max-w-4xl flex-col rounded-sl-lg border border-sl-border-strong bg-sl-surface text-sl-primary shadow-sl-popover">
+            <div className="flex items-start justify-between gap-4 border-b border-sl-border px-6 py-4">
+              <div className="min-w-0">
+                <h3
+                  id="inspect-locations-title"
+                  className="text-lg font-semibold text-sl-heading"
+                >
+                  {t.locationsTitle} · {inspectTarget.label}
+                </h3>
+                <p className="mt-1 font-mono text-xs text-sl-muted">
+                  {inspectTarget.scopeType}:{inspectTarget.id}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectTarget(null)}
+                aria-label={t.close}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-sl-md border border-sl-border bg-sl-elevated text-sl-muted transition-colors hover:border-sl-border-strong hover:text-sl-heading"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto">
+              <ScopeLocationsExplorer
+                scopeLabel={inspectTarget.label}
+                locations={inspectData?.locations ?? []}
+                pools={inspectData?.pools ?? []}
+                loading={inspectLoading}
+                readOnly={inspectTarget.readOnly}
+                locale={locale}
+                onMigrateObjects={(params) =>
+                  inspectTarget.scopeType === 'user'
+                    ? api.migrateUserObjects(inspectTarget.id, params)
+                    : api.migrateSpaceObjects(inspectTarget.id, params)
+                }
+                onAfterMigrate={async () => {
+                  await loadInspectLocations(inspectTarget);
+                  await loadAll();
+                  if (onContextRefresh) await onContextRefresh();
+                }}
+              />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

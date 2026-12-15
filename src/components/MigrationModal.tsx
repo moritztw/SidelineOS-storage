@@ -43,7 +43,6 @@ export function MigrationModal({
 }: MigrationModalProps) {
   const t = getWoerterbuch(locale);
   const isUserScope = target.scopeType === 'user';
-
   const targetOwnerScope = `${target.scopeType}:${target.id}`;
 
   const selectableNodes = useMemo(() => {
@@ -216,7 +215,6 @@ export function MigrationModal({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-5 px-6 py-5">
-            {/* Quelle -> Ziel */}
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <div className="text-xs text-sl-muted">{t.migrationSourceLabel}</div>
@@ -260,7 +258,9 @@ export function MigrationModal({
                             node.qualifiedNodeId === target.nodeId || node.nodeId === target.nodeId;
                           const disabled = node.status !== 'ACTIVE' || isSame;
                           const suffix = isSame
-                            ? ' (aktuell)'
+                            ? locale === 'en'
+                              ? ' (current)'
+                              : ' (aktuell)'
                             : node.status !== 'ACTIVE'
                               ? ` (${node.status})`
                               : '';
@@ -288,7 +288,6 @@ export function MigrationModal({
               </div>
             )}
 
-            {/* Cleanup-Delay */}
             <div className="space-y-2 border-t border-sl-border pt-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
@@ -327,7 +326,6 @@ export function MigrationModal({
               <p className="text-xs text-sl-muted">{t.migrationCleanupDelayHint}</p>
             </div>
 
-            {/* Verifikations-Zusammenfassung */}
             <div className="border-t border-sl-border pt-4">
               <div className="text-xs font-medium text-sl-heading">
                 {t.migrationPipelineTitle}

@@ -1,4 +1,5 @@
 import type {
+  PluginCoreAdminScope,
   PluginCoreStorageDriversScope,
   PluginDbScope,
   RegisteredStorageDriverInfo,
@@ -7,11 +8,21 @@ import type {
   StorageMultipartPartRef,
   StorageProviderAdapter,
 } from '@sidelineos/plugin-sdk';
+import type { StorageOwnerScope } from '../types/storage';
 import {
   formatQualifiedNodeId,
   parseQualifiedNodeId,
   StorageRouterError,
 } from './driverContract';
+import {
+  deleteObjectLocation,
+  deriveScopeAndPluginFromKey,
+  getObjectLocation,
+  inferPoolKindForNode,
+  listObjectLocations,
+  upsertObjectLocation,
+} from './objectLocations';
+import { parseOwnerScope } from './validation';
 
 export interface ResolvedDriverTarget {
   driver: StorageDriverAdapter;
@@ -23,6 +34,42 @@ export interface ResolvedDriverTarget {
 export interface StorageDriverRouterOptions {
   db?: PluginDbScope | null;
   storageDrivers?: PluginCoreStorageDriversScope | null;
+  onMigrateObjects?: (params: {
+    ownerScope: StorageOwnerScope;
+    objectKeys?: string[];
+    prefix?: string;
+    entityUri?: string;
+    targetNodeId: string;
+    cleanupDelayMinutes?: number;
+    coreAdmin?: PluginCoreAdminScope;
+  }) => Promise<{
+    ownerScope: StorageOwnerScope;
+    targetQualifiedNodeId: string;
+    objectsMigrated: number;
+    objectsSkipped: number;
+    bytesMigrated: number;
+    systemQuotaDeltaBytes: number;
+    cleanupScheduledCount: number;
+  }>;
+  onCopyObjectsAcrossScopes?: (params: {
+    sourceOwnerScope: StorageOwnerScope;
+    targetOwnerScope: StorageOwnerScope;
+    items: Array<{
+      sourceKey: string;
+      targetKey: string;
+      pluginId?: string | null;
+      entityUri?: string | null;
+    }>;
+    targetNodeId?: string;
+    coreAdmin?: PluginCoreAdminScope;
+  }) => Promise<{
+    sourceOwnerScope: StorageOwnerScope;
+    targetOwnerScope: StorageOwnerScope;
+    targetQualifiedNodeId: string;
+    objectsCopied: number;
+    bytesCopied: number;
+    targetSystemQuotaDeltaBytes: number;
+  }>;
 }
 
 interface QuotaPolicyDefaultNodeRow {
@@ -30,17 +77,33 @@ interface QuotaPolicyDefaultNodeRow {
 }
 
 /**
- * Zentrale Adressierungs- und `StorageProviderAdapter`-Bridge von `SidelineOS-storage`.
- * Löst qualifizierte (`<driverId>:<nodeId>`) sowie Legacy-Node-IDs (`default`, `garage-eu-1`)
- * auf die registrierten `StorageDriverAdapter` aus `ctx.coreAdmin.storageDrivers` auf.
+ * Zentrale Adressierungs-, Standort-Routing- und `StorageProviderAdapter`-Bridge von `SidelineOS-storage`.
+ *
+ * - Löst qualifizierte (`<driverId>:<nodeId>`) sowie Standard-Node-IDs (`default`) auf registrierte
+ *   `StorageDriverAdapter` auf.
+ * - Verfolgt physische Objekt-Standorte zentral in `storage_object_locations` und routet Downloads
+ *   und Löschungen transparent auf den tatsächlichen Node (auch wenn einzelne Objekte per Tiering
+ *   auf einen anderen Pool verschoben wurden).
  */
 export class StorageDriverRouter {
   private boundDb: PluginDbScope | null;
   private boundDrivers: PluginCoreStorageDriversScope | null;
+  private migrateHandler: StorageDriverRouterOptions['onMigrateObjects'];
+  private copyHandler: StorageDriverRouterOptions['onCopyObjectsAcrossScopes'];
 
   constructor(options: StorageDriverRouterOptions = {}) {
     this.boundDb = options.db ?? null;
     this.boundDrivers = options.storageDrivers ?? null;
+    this.migrateHandler = options.onMigrateObjects;
+    this.copyHandler = options.onCopyObjectsAcrossScopes;
+  }
+
+  setMigrationHooks(hooks: {
+    onMigrateObjects?: StorageDriverRouterOptions['onMigrateObjects'];
+    onCopyObjectsAcrossScopes?: StorageDriverRouterOptions['onCopyObjectsAcrossScopes'];
+  }): void {
+    if (hooks.onMigrateObjects) this.migrateHandler = hooks.onMigrateObjects;
+    if (hooks.onCopyObjectsAcrossScopes) this.copyHandler = hooks.onCopyObjectsAcrossScopes;
   }
 
   bindContext(context: {
@@ -131,7 +194,7 @@ export class StorageDriverRouter {
       };
     }
 
-    // 2) Alias `default` oder leer: konfigurierter Standard-Node -> isDefault-Node -> erster aktiver Node
+    // 2) Alias `default` oder leer: konfigurierter Standard-Node -> isDefault-Node -> erster aktiver System-Node
     if (parsed.isDefaultAlias) {
       if (depth === 0) {
         const configuredDefault = await this.readConfiguredDefaultQualifiedNodeId();
@@ -178,7 +241,7 @@ export class StorageDriverRouter {
       };
     }
 
-    // 3) Legacy unqualifizierte `nodeId` (z. B. `garage-eu-1`): eindeutigen Treffer in `listAllNodes()` suchen
+    // 3) Unqualifizierte `nodeId` (z. B. `garage-eu-1`): eindeutigen Treffer in `listAllNodes()` suchen
     const allNodes = await this.boundDrivers.listAllNodes();
     const matches = allNodes.filter((n) => n.nodeId === parsed.nodeId);
 
@@ -220,6 +283,64 @@ export class StorageDriverRouter {
     };
   }
 
+  /**
+   * Löst den physischen Ziel-Node für Lese-/Löschzugriffe transparent über
+   * `storage_object_locations` auf, bevor auf den Standard-Node des Scopes zurückgefallen wird.
+   */
+  private async resolveTargetForExistingObject(
+    fallbackNodeId: string,
+    key: string
+  ): Promise<ResolvedDriverTarget> {
+    if (this.boundDb) {
+      try {
+        const tracked = await getObjectLocation(this.boundDb, key);
+        if (tracked?.qualifiedNodeId) {
+          return await this.resolveDriverAndNode(tracked.qualifiedNodeId);
+        }
+      } catch {
+        // Fallback auf übergebene Node-ID, falls Standort-Tabelle noch nicht migriert/verfügbar
+      }
+    }
+    return this.resolveDriverAndNode(fallbackNodeId);
+  }
+
+  private async trackUploadedObjectBestEffort(params: {
+    target: ResolvedDriverTarget;
+    key: string;
+    sizeBytes?: number;
+    etag?: string | null;
+    entityUri?: string | null;
+  }): Promise<void> {
+    if (!this.boundDb) return;
+    const derived = deriveScopeAndPluginFromKey(params.key);
+    if (!derived) return;
+
+    try {
+      const allNodes = await this.listAllNodes();
+      const descriptor = allNodes.find(
+        (n) =>
+          n.qualifiedNodeId === params.target.qualifiedNodeId ||
+          (n.driverId === params.target.driverId && n.nodeId === params.target.nodeId)
+      );
+      const poolKind = inferPoolKindForNode(descriptor, derived.ownerScope);
+
+      await upsertObjectLocation(this.boundDb, {
+        objectKey: params.key,
+        ownerScope: derived.ownerScope,
+        qualifiedNodeId: params.target.qualifiedNodeId,
+        driverId: params.target.driverId,
+        nodeId: params.target.nodeId,
+        poolKind,
+        pluginId: derived.pluginId,
+        entityUri: params.entityUri ?? null,
+        sizeBytes: params.sizeBytes ?? 0,
+        etag: params.etag ?? null,
+      });
+    } catch {
+      // Standort-Tracking darf den Upload-Pfad niemals blockieren
+    }
+  }
+
   private async enqueueFailedDeletion(params: {
     driverId: string;
     nodeId: string;
@@ -237,7 +358,7 @@ export class StorageDriverRouter {
 
   /**
    * Erzeugt den verbindlichen `StorageProviderAdapter` (`providerId: 'storage'`)
-   * für `SidelineOS-core`.
+   * für `SidelineOS-core` (SDK v3.0).
    */
   createProviderAdapter(): StorageProviderAdapter {
     return {
@@ -254,7 +375,7 @@ export class StorageDriverRouter {
         });
       },
 
-      presignUpload: async ({ nodeId, key, contentType, expiresInSeconds }) => {
+      presignUpload: async ({ nodeId, key, contentType, expiresInSeconds, sizeBytes, entityUri }) => {
         const target = await this.resolveDriverAndNode(nodeId);
         if (!target.driver.capabilities.directPresignedUrls || !target.driver.presignUpload) {
           throw new StorageRouterError(
@@ -264,16 +385,23 @@ export class StorageDriverRouter {
             { driverId: target.driverId, nodeId: target.nodeId }
           );
         }
-        return target.driver.presignUpload({
+        const signed = await target.driver.presignUpload({
           nodeId: target.nodeId,
           key,
           contentType,
           expiresInSeconds,
         });
+        await this.trackUploadedObjectBestEffort({
+          target,
+          key,
+          sizeBytes,
+          entityUri,
+        });
+        return signed;
       },
 
       presignDownload: async ({ nodeId, key, expiresInSeconds }) => {
-        const target = await this.resolveDriverAndNode(nodeId);
+        const target = await this.resolveTargetForExistingObject(nodeId, key);
         if (!target.driver.capabilities.directPresignedUrls || !target.driver.presignDownload) {
           throw new StorageRouterError(
             `Driver '${target.driverId}' unterstützt keine direkten signierten Download-URLs (directPresignedUrls = false). Proxy-Transfer erforderlich.`,
@@ -289,7 +417,7 @@ export class StorageDriverRouter {
         });
       },
 
-      initiateMultipartUpload: async ({ nodeId, key, contentType }) => {
+      initiateMultipartUpload: async ({ nodeId, key, contentType, sizeBytes, entityUri }) => {
         const target = await this.resolveDriverAndNode(nodeId);
         if (
           !target.driver.capabilities.multipartUpload ||
@@ -302,15 +430,22 @@ export class StorageDriverRouter {
             { driverId: target.driverId, nodeId: target.nodeId }
           );
         }
-        return target.driver.initiateMultipartUpload({
+        const initiated = await target.driver.initiateMultipartUpload({
           nodeId: target.nodeId,
           key,
           contentType,
         });
+        await this.trackUploadedObjectBestEffort({
+          target,
+          key,
+          sizeBytes,
+          entityUri,
+        });
+        return initiated;
       },
 
       presignMultipartPart: async ({ nodeId, key, uploadId, partNumber, expiresInSeconds }) => {
-        const target = await this.resolveDriverAndNode(nodeId);
+        const target = await this.resolveTargetForExistingObject(nodeId, key);
         if (
           !target.driver.capabilities.multipartUpload ||
           !target.driver.presignMultipartPart
@@ -342,7 +477,7 @@ export class StorageDriverRouter {
         uploadId: string;
         parts: StorageMultipartPartRef[];
       }) => {
-        const target = await this.resolveDriverAndNode(nodeId);
+        const target = await this.resolveTargetForExistingObject(nodeId, key);
         if (
           !target.driver.capabilities.multipartUpload ||
           !target.driver.completeMultipartUpload
@@ -354,16 +489,22 @@ export class StorageDriverRouter {
             { driverId: target.driverId, nodeId: target.nodeId }
           );
         }
-        return target.driver.completeMultipartUpload({
+        const completed = await target.driver.completeMultipartUpload({
           nodeId: target.nodeId,
           key,
           uploadId,
           parts,
         });
+        await this.trackUploadedObjectBestEffort({
+          target,
+          key,
+          etag: completed.etag ?? null,
+        });
+        return completed;
       },
 
       abortMultipartUpload: async ({ nodeId, key, uploadId }) => {
-        const target = await this.resolveDriverAndNode(nodeId);
+        const target = await this.resolveTargetForExistingObject(nodeId, key);
         if (
           !target.driver.capabilities.multipartUpload ||
           !target.driver.abortMultipartUpload
@@ -375,17 +516,23 @@ export class StorageDriverRouter {
             { driverId: target.driverId, nodeId: target.nodeId }
           );
         }
-        return target.driver.abortMultipartUpload({
+        await target.driver.abortMultipartUpload({
           nodeId: target.nodeId,
           key,
           uploadId,
         });
+        if (this.boundDb) {
+          await deleteObjectLocation(this.boundDb, key).catch(() => {});
+        }
       },
 
       deleteObject: async ({ nodeId, key }) => {
-        const target = await this.resolveDriverAndNode(nodeId);
+        const target = await this.resolveTargetForExistingObject(nodeId, key);
         try {
           await target.driver.deleteObject({ nodeId: target.nodeId, key });
+          if (this.boundDb) {
+            await deleteObjectLocation(this.boundDb, key).catch(() => {});
+          }
         } catch (err) {
           const message =
             err instanceof Error ? err.message : 'Unbekannter Fehler beim Löschen des Objekts.';
@@ -403,6 +550,46 @@ export class StorageDriverRouter {
             nodeId: target.nodeId,
           });
         }
+      },
+
+      resolveObjectLocations: async ({ ownerScope, objectKeys, prefix, entityUri }) => {
+        if (!this.boundDb) return [];
+        const parsed = parseOwnerScope(ownerScope);
+        const allNodes = await this.listAllNodes();
+        const labelMap = new Map(allNodes.map((n) => [n.qualifiedNodeId, n.label]));
+        return listObjectLocations(
+          this.boundDb,
+          {
+            ownerScope: parsed.ownerScope,
+            objectKeys,
+            prefix,
+            entityUri,
+            limit: 1000,
+          },
+          labelMap
+        );
+      },
+
+      migrateObjects: async (params) => {
+        if (!this.migrateHandler) {
+          throw new StorageRouterError(
+            'Migrations-Handler für Einzelobjekte ist nicht initialisiert.',
+            'MIGRATION_HANDLER_UNAVAILABLE',
+            501
+          );
+        }
+        return this.migrateHandler(params);
+      },
+
+      copyObjectsAcrossScopes: async (params) => {
+        if (!this.copyHandler) {
+          throw new StorageRouterError(
+            'Cross-Scope-Kopie-Handler ist nicht initialisiert.',
+            'COPY_HANDLER_UNAVAILABLE',
+            501
+          );
+        }
+        return this.copyHandler(params);
       },
 
       healthCheck: async (nodeId?: string) => {

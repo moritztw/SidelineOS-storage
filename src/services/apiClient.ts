@@ -1,30 +1,35 @@
 import type {
   BenutzerSpeicherStatus,
-  ClubSpeicherStatus,
+  SpaceDepth,
+  SpaceKind,
+  SpaceSpeicherStatus,
+  SpaceStatus,
+  SpaceStorageMode,
   StorageDriverNodeDescriptor,
-  TeamSpeicherStatus,
 } from '@sidelineos/plugin-sdk';
 import type {
   ApplyDefaultQuotaResult,
+  ChildSpaceStorageOverviewDTO,
   CleanupProcessResult,
   CleanupQueueEntryDTO,
-  ClubStorageOverviewDTO,
   DriverNodeHealthDTO,
   DriversOverviewResponseDTO,
-  MigrateClubNodeResult,
+  LocationsListResponseDTO,
+  MigrateScopeObjectsInput,
+  MigrateScopeObjectsResult,
+  MigrateSpaceNodeResult,
   MigrateUserNodeResult,
   PluginStatusDTO,
   QuotaPolicyUpdateInput,
   QuotaUpdateInput,
-  ReconcileClubUsageResult,
-  ReconcileTeamUsageResult,
+  ReconcileSpaceUsageResult,
   ReconcileUserUsageResult,
   SelfServiceActivateResultDTO,
   SelfServiceOverviewDTO,
   SelfServiceTestResultDTO,
+  SpaceStorageOverviewDTO,
   StorageJobRunDTO,
   StorageQuotaPolicyDTO,
-  TeamStorageOverviewDTO,
   UserStorageOverviewDTO,
 } from '../types/storage';
 
@@ -33,12 +38,21 @@ export type ApiFetchFn = (subPfad: string, init?: RequestInit) => Promise<Respon
 export class StorageApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly lockOwnerNode?: string | null;
+  readonly lockExpiresAt?: string | null;
 
-  constructor(status: number, message: string, code?: string) {
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    extra?: { lockOwnerNode?: string | null; lockExpiresAt?: string | null }
+  ) {
     super(message);
     this.name = 'StorageApiError';
     this.status = status;
     this.code = code;
+    this.lockOwnerNode = extra?.lockOwnerNode ?? null;
+    this.lockExpiresAt = extra?.lockExpiresAt ?? null;
   }
 }
 
@@ -60,13 +74,19 @@ async function parseResponse<T>(res: Response): Promise<T> {
           ? data.error
           : `Anfrage fehlgeschlagen (HTTP ${res.status})`;
     const code = typeof data.code === 'string' ? data.code : undefined;
-    throw new StorageApiError(res.status, msg, code);
+    throw new StorageApiError(res.status, msg, code, {
+      lockOwnerNode: typeof data.lockOwnerNode === 'string' ? data.lockOwnerNode : null,
+      lockExpiresAt: typeof data.lockExpiresAt === 'string' ? data.lockExpiresAt : null,
+    });
   }
   return data as T;
 }
 
 interface RawStorageStatusFields {
   nodeId?: unknown;
+  istByoNode?: unknown;
+  geerbterPoolSpaceId?: unknown;
+  inheritedPoolSpaceId?: unknown;
   quotaBytes?: unknown;
   usedBytes?: unknown;
   softLimitPercent?: unknown;
@@ -74,13 +94,20 @@ interface RawStorageStatusFields {
   softLimitErreicht?: unknown;
   hardLimitErreicht?: unknown;
   explicitUnlimited?: unknown;
-  speicher?: Partial<ClubSpeicherStatus> & Record<string, unknown>;
+  speicher?: Partial<SpaceSpeicherStatus> & Record<string, unknown>;
 }
 
-interface RawClubStorageItem extends RawStorageStatusFields {
+interface RawSpaceStorageItem extends RawStorageStatusFields {
   id?: unknown;
+  spaceId?: unknown;
+  parentSpaceId?: unknown;
+  rootSpaceId?: unknown;
+  depth?: unknown;
   slug?: unknown;
   name?: unknown;
+  kind?: unknown;
+  status?: unknown;
+  storageMode?: unknown;
 }
 
 interface RawUserStorageItem extends RawStorageStatusFields {
@@ -101,6 +128,16 @@ function normalizeStatusFields(raw: RawStorageStatusFields) {
 
   const nodeIdRaw = speicher?.nodeId ?? raw.nodeId;
   const nodeId = typeof nodeIdRaw === 'string' && nodeIdRaw.trim().length > 0 ? nodeIdRaw : 'default';
+
+  const istByoNode = Boolean(speicher?.istByoNode ?? raw.istByoNode);
+  const inheritedPoolSpaceId =
+    typeof speicher?.geerbterPoolSpaceId === 'string'
+      ? speicher.geerbterPoolSpaceId
+      : typeof raw.inheritedPoolSpaceId === 'string'
+        ? raw.inheritedPoolSpaceId
+        : typeof raw.geerbterPoolSpaceId === 'string'
+          ? raw.geerbterPoolSpaceId
+          : null;
 
   const quotaBytes = toFiniteOrNull(
     speicher && 'quotaBytes' in speicher ? speicher.quotaBytes : raw.quotaBytes
@@ -125,315 +162,505 @@ function normalizeStatusFields(raw: RawStorageStatusFields) {
     rawPct !== null
       ? rawPct
       : quotaBytes !== null && quotaBytes > 0
-        ? Number(((usedBytes / quotaBytes) * 100).toFixed(2))
+        ? Math.min(100, Math.round((usedBytes / quotaBytes) * 1000) / 10)
         : null;
 
-  const rawSoft =
-    speicher && typeof speicher.softLimitErreicht === 'boolean'
+  const softLimitErreicht = Boolean(
+    speicher && 'softLimitErreicht' in speicher
       ? speicher.softLimitErreicht
-      : typeof raw.softLimitErreicht === 'boolean'
+      : raw.softLimitErreicht !== undefined
         ? raw.softLimitErreicht
-        : undefined;
-  const rawHard =
-    speicher && typeof speicher.hardLimitErreicht === 'boolean'
+        : auslastungProzent !== null && auslastungProzent >= softLimitPercent
+  );
+  const hardLimitErreicht = Boolean(
+    speicher && 'hardLimitErreicht' in speicher
       ? speicher.hardLimitErreicht
-      : typeof raw.hardLimitErreicht === 'boolean'
+      : raw.hardLimitErreicht !== undefined
         ? raw.hardLimitErreicht
-        : undefined;
-
-  const softLimitErreicht =
-    rawSoft ?? (auslastungProzent !== null && auslastungProzent >= softLimitPercent);
-  const hardLimitErreicht =
-    rawHard ?? (auslastungProzent !== null && auslastungProzent >= 100);
+        : quotaBytes !== null && usedBytes >= quotaBytes
+  );
 
   return {
     nodeId,
+    istByoNode,
+    inheritedPoolSpaceId,
     quotaBytes,
     usedBytes,
     softLimitPercent,
     auslastungProzent,
     softLimitErreicht,
     hardLimitErreicht,
-    explicitUnlimited: raw.explicitUnlimited === true,
   };
 }
 
-/**
- * Normalisiert sowohl die verschachtelte Core-Antwort aus
- * `GET /api/v2/admin/system/clubs-storage` (`{ id, slug, name, speicher: { ... } }`)
- * als auch flache DTOs (z. B. aus `/clubs` in der Preview-Workbench).
- */
-export function normalizeClubStorageOverview(raw: RawClubStorageItem): ClubStorageOverviewDTO {
+export function normalizeSpaceStorageItem(
+  raw: RawSpaceStorageItem,
+  explicitUnlimitedIds: ReadonlySet<string> = new Set()
+): SpaceStorageOverviewDTO {
+  const id = String(raw.id ?? raw.spaceId ?? '');
+  const slug = String(raw.slug ?? id);
+  const name = String(raw.name ?? (slug || id));
+  const parentSpaceId = typeof raw.parentSpaceId === 'string' ? raw.parentSpaceId : null;
+  const rootSpaceId = typeof raw.rootSpaceId === 'string' ? raw.rootSpaceId : id;
+  const depthNum = Number(raw.depth ?? 0);
+  const depth = (depthNum >= 0 && depthNum <= 3 ? depthNum : 0) as SpaceDepth;
+  const kind = (typeof raw.kind === 'string' ? raw.kind : 'group') as SpaceKind;
+  const status = (typeof raw.status === 'string' ? raw.status : 'ACTIVE') as SpaceStatus;
+  const storageMode = (
+    raw.storageMode === 'own' || raw.storageMode === 'inherit_parent'
+      ? raw.storageMode
+      : parentSpaceId === null
+        ? 'own'
+        : 'inherit_parent'
+  ) as SpaceStorageMode;
+
+  const fields = normalizeStatusFields(raw);
+  const explicitUnlimited =
+    fields.quotaBytes === null &&
+    (raw.explicitUnlimited === true || explicitUnlimitedIds.has(id));
+
   return {
-    id: String(raw.id ?? ''),
-    slug: String(raw.slug ?? ''),
-    name: String(raw.name ?? ''),
-    ...normalizeStatusFields(raw),
+    id,
+    parentSpaceId,
+    rootSpaceId,
+    depth,
+    slug,
+    name,
+    kind,
+    status,
+    storageMode,
+    ...fields,
+    explicitUnlimited,
   };
 }
 
-export function normalizeUserStorageOverview(raw: RawUserStorageItem): UserStorageOverviewDTO {
+export function normalizeUserStorageItem(
+  raw: RawUserStorageItem,
+  explicitUnlimitedUuids: ReadonlySet<string> = new Set()
+): UserStorageOverviewDTO {
+  const uuid = String(raw.uuid ?? '');
+  const benutzername = String(raw.benutzername ?? uuid);
+  const vollerName = String(raw.vollerName ?? benutzername);
+  const fields = normalizeStatusFields(raw);
+  const explicitUnlimited =
+    fields.quotaBytes === null &&
+    (raw.explicitUnlimited === true || explicitUnlimitedUuids.has(uuid));
+
   return {
-    uuid: String(raw.uuid ?? ''),
-    benutzername: String(raw.benutzername ?? ''),
-    vollerName: String(raw.vollerName ?? raw.benutzername ?? ''),
-    ...normalizeStatusFields(raw),
+    uuid,
+    benutzername,
+    vollerName,
+    nodeId: fields.nodeId,
+    istByoNode: fields.istByoNode,
+    quotaBytes: fields.quotaBytes,
+    usedBytes: fields.usedBytes,
+    softLimitPercent: fields.softLimitPercent,
+    auslastungProzent: fields.auslastungProzent,
+    softLimitErreicht: fields.softLimitErreicht,
+    hardLimitErreicht: fields.hardLimitErreicht,
+    explicitUnlimited,
   };
+}
+
+function buildLocationsQueryString(params?: {
+  nodeId?: string;
+  pluginId?: string;
+  entityUri?: string;
+  prefix?: string;
+  search?: string;
+  limit?: number;
+}): string {
+  if (!params) return '';
+  const search = new URLSearchParams();
+  if (params.nodeId) search.set('nodeId', params.nodeId);
+  if (params.pluginId) search.set('pluginId', params.pluginId);
+  if (params.entityUri) search.set('entityUri', params.entityUri);
+  if (params.prefix) search.set('prefix', params.prefix);
+  if (params.search) search.set('search', params.search);
+  if (params.limit) search.set('limit', String(params.limit));
+  const qs = search.toString();
+  return qs ? `?${qs}` : '';
 }
 
 export function createStorageApiClient(apiFetch: ApiFetchFn) {
-  const request = async <T>(subPath: string, init?: RequestInit): Promise<T> => {
-    const headers = new Headers(init?.headers ?? {});
-    if (init?.body && !headers.has('Content-Type')) {
-      headers.set('Content-Type', 'application/json');
-    }
-    const res = await apiFetch(subPath, { ...init, headers });
-    return parseResponse<T>(res);
-  };
-
   return {
-    getStatus: () => request<PluginStatusDTO>('/status'),
+    async getStatus(): Promise<PluginStatusDTO> {
+      const res = await apiFetch('/status');
+      return parseResponse<PluginStatusDTO>(res);
+    },
 
-    listDrivers: () => request<DriversOverviewResponseDTO>('/drivers'),
+    async getDrivers(): Promise<DriversOverviewResponseDTO> {
+      const res = await apiFetch('/drivers');
+      return parseResponse<DriversOverviewResponseDTO>(res);
+    },
 
-    checkDriverNodeHealth: (driverId: string, nodeId: string) =>
-      request<DriverNodeHealthDTO>(
-        `/drivers/${encodeURIComponent(driverId)}/nodes/${encodeURIComponent(nodeId)}/health`,
-        { method: 'POST' }
-      ),
+    async checkNodeHealth(driverId: string, nodeId: string): Promise<DriverNodeHealthDTO> {
+      const res = await apiFetch(
+        `/drivers/${encodeURIComponent(driverId)}/nodes/${encodeURIComponent(nodeId)}/health`
+      );
+      return parseResponse<DriverNodeHealthDTO>(res);
+    },
 
-    getQuotaPolicy: () => request<StorageQuotaPolicyDTO>('/quota-policy'),
+    async getQuotaPolicy(): Promise<StorageQuotaPolicyDTO> {
+      const res = await apiFetch('/quota-policy');
+      return parseResponse<StorageQuotaPolicyDTO>(res);
+    },
 
-    updateQuotaPolicy: (input: QuotaPolicyUpdateInput) =>
-      request<StorageQuotaPolicyDTO>('/quota-policy', {
+    async updateQuotaPolicy(input: QuotaPolicyUpdateInput): Promise<StorageQuotaPolicyDTO> {
+      const res = await apiFetch('/quota-policy', {
         method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(input),
-      }),
+      });
+      return parseResponse<StorageQuotaPolicyDTO>(res);
+    },
 
-    getUserQuotaPolicy: () => request<StorageQuotaPolicyDTO>('/user-quota-policy'),
+    async getUserQuotaPolicy(): Promise<StorageQuotaPolicyDTO> {
+      const res = await apiFetch('/user-quota-policy');
+      return parseResponse<StorageQuotaPolicyDTO>(res);
+    },
 
-    updateUserQuotaPolicy: (input: QuotaPolicyUpdateInput) =>
-      request<StorageQuotaPolicyDTO>('/user-quota-policy', {
+    async updateUserQuotaPolicy(input: QuotaPolicyUpdateInput): Promise<StorageQuotaPolicyDTO> {
+      const res = await apiFetch('/user-quota-policy', {
         method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(input),
-      }),
+      });
+      return parseResponse<StorageQuotaPolicyDTO>(res);
+    },
 
-    applyDefaultQuota: (clubIds?: string[]) =>
-      request<ApplyDefaultQuotaResult>('/quota-policy/apply-defaults', {
+    async applyDefaultQuota(spaceIds?: string[]): Promise<ApplyDefaultQuotaResult> {
+      const res = await apiFetch('/quota-policy/apply-defaults', {
         method: 'POST',
-        body: JSON.stringify(clubIds ? { clubIds } : {}),
-      }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(spaceIds ? { spaceIds } : {}),
+      });
+      return parseResponse<ApplyDefaultQuotaResult>(res);
+    },
 
     /**
-     * Lädt die Vereins-Speicherübersicht im Standalone-Preview über `/clubs`
-     * und im Core-Betrieb über `/api/v2/admin/system/clubs-storage`.
+     * Lädt die Space-Speicherübersicht primär über den Plugin-Endpunkt `GET /spaces`,
+     * fällt bei fehlendem `core:org-manage` auf Core-`GET /api/v3/admin/system/spaces-storage` zurück.
      */
-    listClubsStorage: async (): Promise<ClubStorageOverviewDTO[]> => {
-      try {
-        const pluginRes = await apiFetch('/clubs');
-        if (pluginRes.ok) {
-          const payload = (await pluginRes.json()) as { clubs?: RawClubStorageItem[] };
-          if (Array.isArray(payload.clubs)) {
-            return payload.clubs.map(normalizeClubStorageOverview);
-          }
-        }
-      } catch {
-        // Fallback auf Core-System-Route
+    async listSpaces(explicitUnlimitedIds: string[] = []): Promise<SpaceStorageOverviewDTO[]> {
+      const explicitSet = new Set(explicitUnlimitedIds);
+      const res = await apiFetch('/spaces');
+      if (res.ok) {
+        const data = await parseResponse<{ spaces?: RawSpaceStorageItem[] }>(res);
+        return (data.spaces ?? []).map((item) => normalizeSpaceStorageItem(item, explicitSet));
       }
-      const coreRes = await fetch('/api/v2/admin/system/clubs-storage', {
-        credentials: 'include',
-      });
-      const data = await parseResponse<{ clubs?: RawClubStorageItem[] }>(coreRes);
-      return Array.isArray(data.clubs) ? data.clubs.map(normalizeClubStorageOverview) : [];
+
+      if (res.status === 404 && typeof window !== 'undefined') {
+        const coreRes = await fetch('/api/v3/admin/system/spaces-storage', {
+          credentials: 'include',
+        });
+        if (coreRes.ok) {
+          const data = (await coreRes.json()) as {
+            spaces?: RawSpaceStorageItem[];
+          };
+          const rawSpaces = Array.isArray(data.spaces) ? data.spaces : [];
+          return rawSpaces.map((item) => normalizeSpaceStorageItem(item, explicitSet));
+        }
+      }
+
+      return parseResponse<{ spaces: SpaceStorageOverviewDTO[] }>(res).then((d) => d.spaces ?? []);
     },
 
-    setClubQuota: async (
-      clubId: string,
+    async setSpaceQuota(
+      spaceId: string,
       input: QuotaUpdateInput
-    ): Promise<{ speicher: ClubSpeicherStatus; explicitUnlimited: boolean }> =>
-      request<{ speicher: ClubSpeicherStatus; explicitUnlimited: boolean }>(
-        `/clubs/${encodeURIComponent(clubId)}/quota`,
-        {
-          method: 'PUT',
-          body: JSON.stringify(input),
-        }
-      ),
-
-    reconcileClubUsage: (clubId: string, nodeId?: string) =>
-      request<ReconcileClubUsageResult>(`/clubs/${encodeURIComponent(clubId)}/reconcile`, {
-        method: 'POST',
-        body: JSON.stringify(nodeId ? { nodeId } : {}),
-      }),
-
-    assignClubNode: (clubId: string, qualifiedNodeId: string) =>
-      request<{ clubId: string; qualifiedNodeId: string; speicher: ClubSpeicherStatus }>(
-        `/clubs/${encodeURIComponent(clubId)}/node`,
-        {
-          method: 'PUT',
-          body: JSON.stringify({ qualifiedNodeId }),
-        }
-      ),
-
-    migrateClub: (
-      clubId: string,
-      params: { targetQualifiedNodeId: string; cleanupDelayMinutes: number }
-    ) =>
-      request<MigrateClubNodeResult>(`/clubs/${encodeURIComponent(clubId)}/migrate`, {
-        method: 'POST',
-        body: JSON.stringify(params),
-      }),
-
-    listUsersStorage: async (): Promise<{
-      users: UserStorageOverviewDTO[];
-      defaultUserQuota: StorageQuotaPolicyDTO | null;
-    }> => {
-      const payload = await request<{
-        users?: RawUserStorageItem[];
-        defaultUserQuota?: StorageQuotaPolicyDTO;
-      }>('/users');
-      return {
-        users: Array.isArray(payload.users) ? payload.users.map(normalizeUserStorageOverview) : [],
-        defaultUserQuota: payload.defaultUserQuota ?? null,
-      };
-    },
-
-    setUserQuota: async (
-      userUuid: string,
-      input: QuotaUpdateInput
-    ): Promise<{ speicher: BenutzerSpeicherStatus; explicitUnlimited: boolean }> =>
-      request<{ speicher: BenutzerSpeicherStatus; explicitUnlimited: boolean }>(
-        `/users/${encodeURIComponent(userUuid)}/quota`,
-        {
-          method: 'PUT',
-          body: JSON.stringify(input),
-        }
-      ),
-
-    reconcileUserUsage: (userUuid: string, nodeId?: string) =>
-      request<ReconcileUserUsageResult>(`/users/${encodeURIComponent(userUuid)}/reconcile`, {
-        method: 'POST',
-        body: JSON.stringify(nodeId ? { nodeId } : {}),
-      }),
-
-    assignUserNode: (userUuid: string, qualifiedNodeId: string) =>
-      request<{ userUuid: string; qualifiedNodeId: string; speicher: BenutzerSpeicherStatus }>(
-        `/users/${encodeURIComponent(userUuid)}/node`,
-        {
-          method: 'PUT',
-          body: JSON.stringify({ qualifiedNodeId }),
-        }
-      ),
-
-    migrateUser: (
-      userUuid: string,
-      params: { targetQualifiedNodeId: string; cleanupDelayMinutes: number }
-    ) =>
-      request<MigrateUserNodeResult>(`/users/${encodeURIComponent(userUuid)}/migrate`, {
-        method: 'POST',
-        body: JSON.stringify(params),
-      }),
-
-    listCleanupQueue: async (
-      limit = 100
-    ): Promise<{ entries: CleanupQueueEntryDTO[]; dueCount: number; totalCount: number }> =>
-      request<{ entries: CleanupQueueEntryDTO[]; dueCount: number; totalCount: number }>(
-        `/cleanup-queue?limit=${encodeURIComponent(String(limit))}`
-      ),
-
-    processCleanupQueue: (options?: { limit?: number; includeScheduled?: boolean }) =>
-      request<CleanupProcessResult>('/cleanup-queue/process', {
-        method: 'POST',
-        body: JSON.stringify(options ?? {}),
-      }),
-
-    removeCleanupEntry: (id: number) =>
-      request<{ removed: boolean; id: number }>(`/cleanup-queue/${encodeURIComponent(String(id))}`, {
-        method: 'DELETE',
-      }),
-
-    listJobRuns: async (limit = 25): Promise<StorageJobRunDTO[]> => {
-      const data = await request<{ jobs: StorageJobRunDTO[] }>(
-        `/jobs?limit=${encodeURIComponent(String(limit))}`
-      );
-      return data.jobs ?? [];
-    },
-
-    // ---- Self-Service BYO Storage (Account & Club Scope) ----
-    getSelfServiceOverview: () => request<SelfServiceOverviewDTO>('/self-service/overview'),
-
-    testSelfServiceNode: (input: { driverId: string; config: Record<string, unknown> }) =>
-      request<SelfServiceTestResultDTO>('/self-service/test', {
-        method: 'POST',
+    ): Promise<{ speicher: SpaceSpeicherStatus; explicitUnlimited: boolean }> {
+      const res = await apiFetch(`/spaces/${encodeURIComponent(spaceId)}/quota`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(input),
-      }),
+      });
+      return parseResponse<{ speicher: SpaceSpeicherStatus; explicitUnlimited: boolean }>(res);
+    },
 
-    upsertSelfServiceNode: (input: {
-      driverId: string;
+    async reconcileSpace(spaceId: string, nodeId?: string): Promise<ReconcileSpaceUsageResult> {
+      const res = await apiFetch(`/spaces/${encodeURIComponent(spaceId)}/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(nodeId ? { nodeId } : {}),
+      });
+      return parseResponse<ReconcileSpaceUsageResult>(res);
+    },
+
+    async assignSpaceNode(
+      spaceId: string,
+      nodeId: string
+    ): Promise<{ speicher: SpaceSpeicherStatus; qualifiedNodeId: string }> {
+      const res = await apiFetch(`/spaces/${encodeURIComponent(spaceId)}/node`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nodeId }),
+      });
+      return parseResponse<{ speicher: SpaceSpeicherStatus; qualifiedNodeId: string }>(res);
+    },
+
+    async migrateSpaceNode(
+      spaceId: string,
+      targetQualifiedNodeId: string,
+      cleanupDelayMinutes = 60
+    ): Promise<MigrateSpaceNodeResult> {
+      const res = await apiFetch(`/spaces/${encodeURIComponent(spaceId)}/migrate-node`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetQualifiedNodeId, cleanupDelayMinutes }),
+      });
+      return parseResponse<MigrateSpaceNodeResult>(res);
+    },
+
+    async listSpaceLocations(
+      spaceId: string,
+      params?: { nodeId?: string; pluginId?: string; entityUri?: string; search?: string; limit?: number }
+    ): Promise<LocationsListResponseDTO> {
+      const res = await apiFetch(
+        `/spaces/${encodeURIComponent(spaceId)}/locations${buildLocationsQueryString(params)}`
+      );
+      return parseResponse<LocationsListResponseDTO>(res);
+    },
+
+    async migrateSpaceObjects(
+      spaceId: string,
+      input: MigrateScopeObjectsInput
+    ): Promise<MigrateScopeObjectsResult> {
+      const res = await apiFetch(`/spaces/${encodeURIComponent(spaceId)}/migrate-objects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      return parseResponse<MigrateScopeObjectsResult>(res);
+    },
+
+    // ---- Benutzer-Speicherpools ----
+
+    async listUsers(explicitUnlimitedUuids: string[] = []): Promise<UserStorageOverviewDTO[]> {
+      const explicitSet = new Set(explicitUnlimitedUuids);
+      const res = await apiFetch('/users');
+      const data = await parseResponse<{ users?: RawUserStorageItem[] }>(res);
+      return (data.users ?? []).map((item) => normalizeUserStorageItem(item, explicitSet));
+    },
+
+    async setUserQuota(
+      userUuid: string,
+      input: QuotaUpdateInput
+    ): Promise<{ speicher: BenutzerSpeicherStatus; explicitUnlimited: boolean }> {
+      const res = await apiFetch(`/users/${encodeURIComponent(userUuid)}/quota`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      return parseResponse<{ speicher: BenutzerSpeicherStatus; explicitUnlimited: boolean }>(res);
+    },
+
+    async reconcileUser(userUuid: string, nodeId?: string): Promise<ReconcileUserUsageResult> {
+      const res = await apiFetch(`/users/${encodeURIComponent(userUuid)}/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(nodeId ? { nodeId } : {}),
+      });
+      return parseResponse<ReconcileUserUsageResult>(res);
+    },
+
+    async assignUserNode(
+      userUuid: string,
+      nodeId: string
+    ): Promise<{ speicher: BenutzerSpeicherStatus; qualifiedNodeId: string }> {
+      const res = await apiFetch(`/users/${encodeURIComponent(userUuid)}/node`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nodeId }),
+      });
+      return parseResponse<{ speicher: BenutzerSpeicherStatus; qualifiedNodeId: string }>(res);
+    },
+
+    async migrateUserNode(
+      userUuid: string,
+      targetQualifiedNodeId: string,
+      cleanupDelayMinutes = 60
+    ): Promise<MigrateUserNodeResult> {
+      const res = await apiFetch(`/users/${encodeURIComponent(userUuid)}/migrate-node`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetQualifiedNodeId, cleanupDelayMinutes }),
+      });
+      return parseResponse<MigrateUserNodeResult>(res);
+    },
+
+    async listUserLocations(
+      userUuid: string,
+      params?: { nodeId?: string; pluginId?: string; entityUri?: string; search?: string; limit?: number }
+    ): Promise<LocationsListResponseDTO> {
+      const res = await apiFetch(
+        `/users/${encodeURIComponent(userUuid)}/locations${buildLocationsQueryString(params)}`
+      );
+      return parseResponse<LocationsListResponseDTO>(res);
+    },
+
+    async migrateUserObjects(
+      userUuid: string,
+      input: MigrateScopeObjectsInput
+    ): Promise<MigrateScopeObjectsResult> {
+      const res = await apiFetch(`/users/${encodeURIComponent(userUuid)}/migrate-objects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      return parseResponse<MigrateScopeObjectsResult>(res);
+    },
+
+    // ---- Self-Service (Account & Space) ----
+
+    async getSelfServiceOverview(): Promise<SelfServiceOverviewDTO> {
+      const res = await apiFetch('/self-service/overview');
+      return parseResponse<SelfServiceOverviewDTO>(res);
+    },
+
+    async listSelfServiceLocations(params?: {
       nodeId?: string;
+      pluginId?: string;
+      entityUri?: string;
+      prefix?: string;
+      search?: string;
+      limit?: number;
+    }): Promise<LocationsListResponseDTO> {
+      const res = await apiFetch(`/self-service/locations${buildLocationsQueryString(params)}`);
+      return parseResponse<LocationsListResponseDTO>(res);
+    },
+
+    async migrateSelfServiceObjects(
+      input: MigrateScopeObjectsInput
+    ): Promise<MigrateScopeObjectsResult> {
+      const res = await apiFetch('/self-service/migrate-objects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      return parseResponse<MigrateScopeObjectsResult>(res);
+    },
+
+    async testSelfServiceNodeConfig(
+      driverId: string,
+      config: Record<string, unknown>
+    ): Promise<SelfServiceTestResultDTO> {
+      const res = await apiFetch('/self-service/nodes/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ driverId, config }),
+      });
+      return parseResponse<SelfServiceTestResultDTO>(res);
+    },
+
+    async createSelfServiceNode(input: {
+      driverId: string;
       label: string;
       config: Record<string, unknown>;
-    }) =>
-      request<{ node: StorageDriverNodeDescriptor }>('/self-service/nodes', {
+    }): Promise<{ node: StorageDriverNodeDescriptor }> {
+      const res = await apiFetch('/self-service/nodes', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(input),
-      }),
-
-    deleteSelfServiceNode: (qualifiedNodeId: string) =>
-      request<{ deleted: boolean; qualifiedNodeId: string }>(
-        `/self-service/nodes/${encodeURIComponent(qualifiedNodeId)}`,
-        { method: 'DELETE' }
-      ),
-
-    activateSelfServiceNode: (input: {
-      targetQualifiedNodeId: string;
-      migrateExisting?: boolean;
-      cleanupDelayMinutes?: number;
-    }) =>
-      request<SelfServiceActivateResultDTO>('/self-service/activate', {
-        method: 'POST',
-        body: JSON.stringify(input),
-      }),
-
-    // ---- Club-Scope: Team-Unterkontingente ----
-    listSelfServiceTeams: async (): Promise<TeamStorageOverviewDTO[]> => {
-      const data = await request<{ teams?: TeamStorageOverviewDTO[] }>('/self-service/teams');
-      return Array.isArray(data.teams) ? data.teams : [];
+      });
+      return parseResponse<{ node: StorageDriverNodeDescriptor }>(res);
     },
 
-    setSelfServiceTeamQuota: (teamId: string, input: QuotaUpdateInput) =>
-      request<{ teamId: string; speicher: TeamSpeicherStatus }>(
-        `/self-service/teams/${encodeURIComponent(teamId)}/quota`,
+    async updateSelfServiceNode(
+      driverId: string,
+      nodeId: string,
+      input: { label: string; config: Record<string, unknown> }
+    ): Promise<{ node: StorageDriverNodeDescriptor }> {
+      const res = await apiFetch(
+        `/self-service/nodes/${encodeURIComponent(driverId)}/${encodeURIComponent(nodeId)}`,
         {
           method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(input),
         }
-      ),
-
-    // ---- Sysadmin: Team-Unterkontingente ----
-    listClubTeams: async (clubId: string): Promise<TeamStorageOverviewDTO[]> => {
-      const data = await request<{ teams?: TeamStorageOverviewDTO[] }>(
-        `/clubs/${encodeURIComponent(clubId)}/teams`
       );
-      return Array.isArray(data.teams) ? data.teams : [];
+      return parseResponse<{ node: StorageDriverNodeDescriptor }>(res);
     },
 
-    setTeamQuota: (teamId: string, input: QuotaUpdateInput) =>
-      request<{ teamId: string; speicher: TeamSpeicherStatus }>(
-        `/teams/${encodeURIComponent(teamId)}/quota`,
+    async deleteSelfServiceNode(
+      driverId: string,
+      nodeId: string
+    ): Promise<{ deleted: true; qualifiedNodeId: string }> {
+      const res = await apiFetch(
+        `/self-service/nodes/${encodeURIComponent(driverId)}/${encodeURIComponent(nodeId)}`,
+        { method: 'DELETE' }
+      );
+      return parseResponse<{ deleted: true; qualifiedNodeId: string }>(res);
+    },
+
+    async activateSelfServiceNode(input: {
+      targetNodeId: string;
+      migrateExisting: boolean;
+      cleanupDelayMinutes?: number;
+    }): Promise<SelfServiceActivateResultDTO> {
+      const res = await apiFetch('/self-service/activate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      return parseResponse<SelfServiceActivateResultDTO>(res);
+    },
+
+    async listSelfServiceChildSpaces(): Promise<{
+      childSpaces: ChildSpaceStorageOverviewDTO[];
+      supported: boolean;
+    }> {
+      const res = await apiFetch('/self-service/child-spaces');
+      return parseResponse<{ childSpaces: ChildSpaceStorageOverviewDTO[]; supported: boolean }>(res);
+    },
+
+    async setSelfServiceChildSpaceQuota(
+      childSpaceId: string,
+      input: QuotaUpdateInput
+    ): Promise<{ speicher: SpaceSpeicherStatus }> {
+      const res = await apiFetch(
+        `/self-service/child-spaces/${encodeURIComponent(childSpaceId)}/quota`,
         {
           method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(input),
         }
-      ),
+      );
+      return parseResponse<{ speicher: SpaceSpeicherStatus }>(res);
+    },
 
-    reconcileTeamUsage: (clubId: string, teamId: string, nodeId?: string) =>
-      request<ReconcileTeamUsageResult>(
-        `/clubs/${encodeURIComponent(clubId)}/teams/${encodeURIComponent(teamId)}/reconcile`,
-        {
-          method: 'POST',
-          body: JSON.stringify(nodeId ? { nodeId } : {}),
-        }
-      ),
+    // ---- Cleanup & Jobs ----
+
+    async listCleanupQueue(
+      limit = 100
+    ): Promise<{ entries: CleanupQueueEntryDTO[]; dueCount: number; totalCount: number }> {
+      const res = await apiFetch(`/cleanup-queue?limit=${limit}`);
+      return parseResponse<{
+        entries: CleanupQueueEntryDTO[];
+        dueCount: number;
+        totalCount: number;
+      }>(res);
+    },
+
+    async processCleanupQueue(includeScheduled = false): Promise<CleanupProcessResult> {
+      const res = await apiFetch('/cleanup-queue/process', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeScheduled }),
+      });
+      return parseResponse<CleanupProcessResult>(res);
+    },
+
+    async removeCleanupEntry(id: number): Promise<{ deleted: true; id: number }> {
+      const res = await apiFetch(`/cleanup-queue/${id}`, { method: 'DELETE' });
+      return parseResponse<{ deleted: true; id: number }>(res);
+    },
+
+    async listJobs(limit = 25): Promise<StorageJobRunDTO[]> {
+      const res = await apiFetch(`/jobs?limit=${limit}`);
+      const data = await parseResponse<{ jobs: StorageJobRunDTO[] }>(res);
+      return data.jobs ?? [];
+    },
   };
 }
 

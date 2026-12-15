@@ -1,6 +1,8 @@
+import type { StorageOwnerScope, StorageOwnerScopeType } from '../types/storage';
+
 export const BYTES_PER_MIB = 1024 * 1024;
 export const BYTES_PER_GIB = 1024 * 1024 * 1024;
-export const DEFAULT_QUOTA_BYTES = 25 * BYTES_PER_GIB; // 25 GiB (Vereine)
+export const DEFAULT_QUOTA_BYTES = 25 * BYTES_PER_GIB; // 25 GiB (Spaces)
 export const DEFAULT_USER_QUOTA_BYTES = 0; // 0 Bytes = Uploads fuer neue Benutzer gesperrt
 export const DEFAULT_SOFT_LIMIT_PERCENT = 90;
 
@@ -20,17 +22,45 @@ const SCOPE_ENTITY_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const DRIVER_ID_REGEX = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const NODE_SEGMENT_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const QUALIFIED_NODE_REGEX = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
+const ENTITY_URI_REGEX = /^sideline:\/\/[a-z0-9-]{2,48}\/[a-z0-9._-]{1,64}\/[a-z0-9._:-]{1,128}$/i;
 
-export function formatOwnerScope(scopeType: 'club' | 'user', targetId: string): `club:${string}` | `user:${string}` {
-  return scopeType === 'user' ? `user:${targetId}` : `club:${targetId}`;
+export function formatOwnerScope(
+  scopeType: StorageOwnerScopeType,
+  targetId: string
+): StorageOwnerScope {
+  return scopeType === 'user' ? `user:${targetId}` : `space:${targetId}`;
 }
 
-export function validateClubId(raw: unknown): string {
+export function objectPrefixForScope(scopeType: StorageOwnerScopeType, targetId: string): string {
+  return scopeType === 'user' ? `users/${targetId}/` : `spaces/${targetId}/`;
+}
+
+export function parseOwnerScope(raw: unknown): {
+  scopeType: StorageOwnerScopeType;
+  targetId: string;
+  ownerScope: StorageOwnerScope;
+} {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (value.startsWith('space:')) {
+    const targetId = validateSpaceId(value.slice('space:'.length));
+    return { scopeType: 'space', targetId, ownerScope: `space:${targetId}` };
+  }
+  if (value.startsWith('user:')) {
+    const targetId = validateUserUuid(value.slice('user:'.length));
+    return { scopeType: 'user', targetId, ownerScope: `user:${targetId}` };
+  }
+  throw new StorageValidationError(
+    'Ungültiger Owner-Scope. Erwartet wird "space:<spaceId>" oder "user:<userUuid>".',
+    'INVALID_OWNER_SCOPE'
+  );
+}
+
+export function validateSpaceId(raw: unknown): string {
   const value = typeof raw === 'string' ? raw.trim() : '';
   if (!value || !SCOPE_ENTITY_ID_REGEX.test(value) || value.includes('..')) {
     throw new StorageValidationError(
-      'Ungültige Vereins-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich ohne "..".',
-      'INVALID_CLUB_ID'
+      'Ungültige Space-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich ohne "..".',
+      'INVALID_SPACE_ID'
     );
   }
   return value;
@@ -42,17 +72,6 @@ export function validateUserUuid(raw: unknown): string {
     throw new StorageValidationError(
       'Ungültige Benutzer-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich ohne ".." (z. B. usr-550e8400-...).',
       'INVALID_USER_UUID'
-    );
-  }
-  return value;
-}
-
-export function validateTeamId(raw: unknown): string {
-  const value = typeof raw === 'string' ? raw.trim() : '';
-  if (!value || !SCOPE_ENTITY_ID_REGEX.test(value) || value.includes('..')) {
-    throw new StorageValidationError(
-      'Ungültige Team-ID. Erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich ohne "..".',
-      'INVALID_TEAM_ID'
     );
   }
   return value;
@@ -105,6 +124,75 @@ export function validateQualifiedNodeId(raw: unknown): string {
     const nodePart = value.slice(colonIdx + 1);
     validateDriverId(driverPart);
     validateNodeIdSegment(nodePart);
+  }
+  return value;
+}
+
+export function validateObjectKeyForScope(
+  raw: unknown,
+  scopeType: StorageOwnerScopeType,
+  targetId: string
+): string {
+  const value = typeof raw === 'string' ? raw.trim().replace(/^\/+/, '') : '';
+  const requiredPrefix = objectPrefixForScope(scopeType, targetId);
+  if (
+    !value ||
+    value.length > 1024 ||
+    value.includes('..') ||
+    value.includes('\\') ||
+    /[\u0000-\u001f]/.test(value)
+  ) {
+    throw new StorageValidationError(
+      'Ungültiger Objektpfad (enthält unzulässige Zeichen oder Pfad-Traversal).',
+      'INVALID_OBJECT_KEY'
+    );
+  }
+  if (!value.startsWith(requiredPrefix) || value.length <= requiredPrefix.length) {
+    throw new StorageValidationError(
+      `Objektpfad '${value}' liegt außerhalb des erlaubten Scope-Präfixes '${requiredPrefix}'.`,
+      'OBJECT_KEY_OUT_OF_SCOPE',
+      403
+    );
+  }
+  return value;
+}
+
+export function validateObjectPrefixForScope(
+  raw: unknown,
+  scopeType: StorageOwnerScopeType,
+  targetId: string
+): string {
+  const value = typeof raw === 'string' ? raw.trim().replace(/^\/+/, '') : '';
+  const requiredPrefix = objectPrefixForScope(scopeType, targetId);
+  if (
+    !value ||
+    value.length > 1024 ||
+    value.includes('..') ||
+    value.includes('\\') ||
+    /[\u0000-\u001f]/.test(value)
+  ) {
+    throw new StorageValidationError(
+      'Ungültiges Objekt-Präfix.',
+      'INVALID_OBJECT_PREFIX'
+    );
+  }
+  if (!value.startsWith(requiredPrefix)) {
+    throw new StorageValidationError(
+      `Objekt-Präfix '${value}' liegt außerhalb des erlaubten Scopes '${requiredPrefix}'.`,
+      'OBJECT_KEY_OUT_OF_SCOPE',
+      403
+    );
+  }
+  return value;
+}
+
+export function validateEntityUri(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || !ENTITY_URI_REGEX.test(value)) {
+    throw new StorageValidationError(
+      'Ungültige Entity-URI (erwartet z. B. "sideline://video/video/vid-42").',
+      'INVALID_ENTITY_URI'
+    );
   }
   return value;
 }
@@ -190,13 +278,11 @@ function parseFiniteQuotaBytes(
   return null;
 }
 
-export interface ValidatedClubQuotaParams {
+export interface ValidatedScopeQuotaParams {
   quotaBytes: number | null;
   softLimitPercent: number;
   explicitUnlimited: boolean;
 }
-
-export type ValidatedScopeQuotaParams = ValidatedClubQuotaParams;
 
 export function validateScopeQuotaParams(
   body: Record<string, unknown>,
@@ -244,15 +330,14 @@ export function validateScopeQuotaParams(
   };
 }
 
-export function validateClubQuotaParams(body: Record<string, unknown>): ValidatedClubQuotaParams {
-  return validateScopeQuotaParams(body, { allowZero: false });
+export function validateSpaceQuotaParams(
+  body: Record<string, unknown>,
+  options: { allowZero?: boolean } = {}
+): ValidatedScopeQuotaParams {
+  return validateScopeQuotaParams(body, { allowZero: options.allowZero ?? false });
 }
 
 export function validateUserQuotaParams(body: Record<string, unknown>): ValidatedScopeQuotaParams {
-  return validateScopeQuotaParams(body, { allowZero: true });
-}
-
-export function validateTeamQuotaParams(body: Record<string, unknown>): ValidatedScopeQuotaParams {
   return validateScopeQuotaParams(body, { allowZero: true });
 }
 

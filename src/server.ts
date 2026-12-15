@@ -1,119 +1,128 @@
-import type {
-  PluginBackendAnfrage,
-  PluginBackendAntwort,
-  PluginBackendKontext,
-  PrivilegiertePluginPermission,
-  SidelineBackendPlugin,
-  StorageDriverNodeDescriptor,
+import {
+  definiereBackendPlugin,
+  type PluginBackendAnfrage,
+  type PluginBackendAntwort,
+  type PluginBackendKontext,
+  type PluginSqlMigration,
+  type PrivilegiertePluginPermission,
+  type SidelineBackendPlugin,
+  type StorageDriverNodeDescriptor,
 } from '@sidelineos/plugin-sdk';
-import sql001 from '../migrations/001_storage_schema.sql';
-import sql002 from '../migrations/002_scope_quotas.sql';
+import migration001Sql from '../migrations/001_storage_schema.sql';
+import migration002Sql from '../migrations/002_scope_quotas.sql';
+import migration003Sql from '../migrations/003_unified_spaces_and_locations.sql';
 import { manifest } from './manifest';
 import { formatQualifiedNodeId, StorageRouterError } from './services/driverContract';
-import { StorageDriverRouter, type StorageDriverRouterOptions } from './services/driverRouter';
+import { StorageDriverRouter } from './services/driverRouter';
+import { listObjectLocations } from './services/objectLocations';
 import {
   activateSelfServiceNode,
+  assertSelfServiceWritable,
+  buildScopePoolsSummary,
   buildSelfServiceOverview,
   deleteSelfServiceNode,
+  listSelfServiceLocations,
+  migrateSelfServiceObjects,
   resolveSelfServiceContext,
+  SpaceLockedError,
   testSelfServiceNodeConfig,
   upsertSelfServiceNode,
 } from './services/selfServiceOperations';
 import {
-  applyDefaultQuotaToClubs,
+  applyDefaultQuotaToSpaces,
+  copyObjectsAcrossScopes,
   countCleanupQueue,
-  getExplicitUnlimitedClubIds,
+  getExplicitUnlimitedSpaceIds,
   getExplicitUnlimitedUserUuids,
   getQuotaPolicy,
   getUserQuotaPolicy,
   listCleanupQueue,
   listRecentJobRuns,
-  migrateClubBetweenNodes,
+  migrateScopeObjects,
+  migrateSpaceBetweenNodes,
   migrateUserBetweenNodes,
   processCleanupQueue,
-  reconcileClubStorageUsage,
-  reconcileTeamStorageUsage,
+  reconcileSpaceStorageUsage,
   reconcileUserStorageUsage,
   removeCleanupQueueEntry,
-  setClubQuotaWithOverride,
+  setSpaceQuotaWithOverride,
   setUserQuotaWithOverride,
   updateQuotaPolicy,
   updateUserQuotaPolicy,
 } from './services/storageOperations';
 import {
   DEFAULT_QUOTA_BYTES,
+  formatOwnerScope,
+  parseOwnerScope,
   StorageValidationError,
   validateCleanupDelayMinutes,
-  validateClubId,
-  validateClubQuotaParams,
   validateDriverId,
   validateNodeIdSegment,
   validateQualifiedNodeId,
   validateQuotaPolicyParams,
-  validateTeamId,
-  validateTeamQuotaParams,
+  validateSpaceId,
+  validateSpaceQuotaParams,
   validateUserQuotaParams,
   validateUserQuotaPolicyParams,
   validateUserUuid,
 } from './services/validation';
 import type {
-  ClubStorageOverviewDTO,
-  DriverNodeHealthDTO,
+  CapabilityStatusDTO,
+  ChildSpaceStorageOverviewDTO,
   DriverOverviewDTO,
-  DriversOverviewResponseDTO,
   PluginStatusDTO,
-  TeamStorageOverviewDTO,
+  SpaceStorageOverviewDTO,
   UserStorageOverviewDTO,
 } from './types/storage';
 
-const TRACKED_CAPABILITIES: readonly PrivilegiertePluginPermission[] = [
+export const STORAGE_MIGRATIONS: readonly PluginSqlMigration[] = [
+  {
+    name: '001_storage_schema.sql',
+    sql: migration001Sql,
+  },
+  {
+    name: '002_scope_quotas.sql',
+    sql: migration002Sql,
+  },
+  {
+    name: '003_unified_spaces_and_locations.sql',
+    sql: migration003Sql,
+  },
+];
+
+const RELEVANT_CAPABILITIES: readonly PrivilegiertePluginPermission[] = [
   'storage:provider',
   'core:storage-quota-manage',
   'core:storage-nodes-manage',
 ];
 
-function normalizePath(rawPath: string): string {
-  const trimmed = (rawPath || '/').trim().replace(/\/+$/, '');
-  if (!trimmed) return '/';
-  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-}
-
-function parseOptionalInt(value: unknown, fallback: number): number {
-  if (value === undefined || value === null || value === '') return fallback;
-  const n = Number(value);
-  return Number.isFinite(n) ? Math.floor(n) : fallback;
-}
-
 function asBodyObject(body: unknown): Record<string, unknown> {
-  return body && typeof body === 'object' && !Array.isArray(body)
-    ? (body as Record<string, unknown>)
-    : {};
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    return body as Record<string, unknown>;
+  }
+  return {};
 }
 
-function errorResponse(err: unknown): PluginBackendAntwort {
-  if (err instanceof StorageValidationError) {
-    return {
-      status: err.statusCode,
-      body: { fehler: err.message, code: err.code },
-    };
+function normalizePath(rawPath: string): string {
+  const trimmed = (rawPath || '/').trim();
+  const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  if (withLeading.length > 1 && withLeading.endsWith('/')) {
+    return withLeading.slice(0, -1);
   }
-  if (err instanceof StorageRouterError) {
+  return withLeading;
+}
+
+function requireSysadmin(ctx: PluginBackendKontext): PluginBackendAntwort | null {
+  if (!ctx.user?.istSysadmin) {
     return {
-      status: err.statusCode,
+      status: 403,
       body: {
-        fehler: err.message,
-        code: err.code,
-        driverId: err.driverId,
-        nodeId: err.nodeId,
+        fehler: 'Nur Systemadministratoren dürfen Storage-Infrastruktur-Endpunkte aufrufen.',
+        code: 'SYSADMIN_REQUIRED',
       },
     };
   }
-  const message =
-    err instanceof Error ? err.message : 'Unerwarteter Fehler im SidelineOS-Storage-Plugin.';
-  return {
-    status: 500,
-    body: { fehler: message, code: 'STORAGE_PLUGIN_ERROR' },
-  };
+  return null;
 }
 
 function requireCapability(
@@ -124,7 +133,7 @@ function requireCapability(
     return {
       status: 403,
       body: {
-        fehler: `Privilegierte Capability '${capability}' ist für dieses Plugin noch nicht im Notfall-Admin freigegeben.`,
+        fehler: `Privilegierte Capability '${capability}' ist für Plugin 'storage' nicht freigegeben.`,
         code: 'CAPABILITY_REQUIRED',
         capability,
       },
@@ -133,21 +142,192 @@ function requireCapability(
   return null;
 }
 
-/**
- * Factory für das `storage` Backend-Plugin (erleichtert isolierte Tests und
- * direkte Bindung an Driver-Scopes).
- */
-export function createStorageBackendPlugin(
-  options: StorageDriverRouterOptions = {}
-): SidelineBackendPlugin & { router: StorageDriverRouter } {
-  const router = new StorageDriverRouter(options);
+function toErrorResponse(err: unknown): PluginBackendAntwort {
+  if (err instanceof SpaceLockedError) {
+    return {
+      status: 423,
+      body: {
+        fehler: err.message,
+        code: err.code,
+        lockOwnerNode: err.lockOwnerNode,
+        lockExpiresAt: err.lockExpiresAt,
+      },
+    };
+  }
+  if (err instanceof StorageValidationError) {
+    return {
+      status: err.statusCode,
+      body: {
+        fehler: err.message,
+        code: err.code,
+      },
+    };
+  }
+  if (err instanceof StorageRouterError) {
+    return {
+      status: err.statusCode,
+      body: {
+        fehler: err.message,
+        code: err.code,
+        ...(err.driverId ? { driverId: err.driverId } : {}),
+        ...(err.nodeId ? { nodeId: err.nodeId } : {}),
+      },
+    };
+  }
+
+  const statusCode =
+    err &&
+    typeof err === 'object' &&
+    'statusCode' in err &&
+    typeof (err as { statusCode?: unknown }).statusCode === 'number'
+      ? (err as { statusCode: number }).statusCode
+      : 500;
+  const message =
+    err instanceof Error ? err.message : 'Unerwarteter Fehler im Storage-Plugin.';
+
+  return {
+    status: statusCode,
+    body: {
+      fehler: message,
+      code: 'INTERNAL_STORAGE_ERROR',
+    },
+  };
+}
+
+function queryStringParam(query: Record<string, unknown>, key: string): string | undefined {
+  const raw = query?.[key];
+  if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
+  return undefined;
+}
+
+async function buildDriversOverview(router: StorageDriverRouter): Promise<{
+  drivers: DriverOverviewDTO[];
+  nodes: StorageDriverNodeDescriptor[];
+}> {
+  const registered = router.listDrivers();
+  const drivers: DriverOverviewDTO[] = [];
+  const allNodes: StorageDriverNodeDescriptor[] = [];
+
+  for (const info of registered) {
+    const adapter = router.getDriver(info.driverId);
+    if (!adapter) {
+      drivers.push({
+        pluginId: info.pluginId,
+        driverId: info.driverId,
+        label: info.label,
+        capabilities: info.capabilities,
+        supportsSelfService: info.supportsSelfService,
+        configSchema: info.configSchema,
+        nodes: [],
+        error: 'Driver-Adapter derzeit nicht gebunden.',
+      });
+      continue;
+    }
+
+    try {
+      const nodes = await adapter.listNodes();
+      drivers.push({
+        pluginId: info.pluginId,
+        driverId: info.driverId,
+        label: info.label,
+        capabilities: info.capabilities,
+        supportsSelfService: adapter.supportsSelfService ?? info.supportsSelfService,
+        configSchema: adapter.configSchema ?? info.configSchema,
+        nodes,
+      });
+      allNodes.push(...nodes);
+    } catch (err) {
+      drivers.push({
+        pluginId: info.pluginId,
+        driverId: info.driverId,
+        label: info.label,
+        capabilities: info.capabilities,
+        supportsSelfService: adapter.supportsSelfService ?? info.supportsSelfService,
+        configSchema: adapter.configSchema ?? info.configSchema,
+        nodes: [],
+        error: err instanceof Error ? err.message : 'Nodes konnten nicht abgefragt werden.',
+      });
+    }
+  }
+
+  return { drivers, nodes: allNodes };
+}
+
+export function createStorageBackendPlugin(): SidelineBackendPlugin {
+  const router = new StorageDriverRouter();
+
+  router.setMigrationHooks({
+    onMigrateObjects: async (params) => {
+      const db = router.getDb();
+      if (!db) {
+        throw new StorageRouterError(
+          'Plugin-Datenbank ist nicht an StorageDriverRouter gebunden.',
+          'DB_NOT_BOUND',
+          503
+        );
+      }
+      const parsed = parseOwnerScope(params.ownerScope);
+      const result = await migrateScopeObjects({
+        scopeType: parsed.scopeType,
+        targetId: parsed.targetId,
+        objectKeys: params.objectKeys,
+        prefix: params.prefix,
+        entityUri: params.entityUri,
+        targetQualifiedNodeId: validateQualifiedNodeId(params.targetNodeId),
+        cleanupDelayMinutes: params.cleanupDelayMinutes ?? 0,
+        db,
+        router,
+        coreAdmin: params.coreAdmin,
+      });
+      return {
+        ownerScope: result.ownerScope,
+        targetQualifiedNodeId: result.targetQualifiedNodeId,
+        objectsMigrated: result.objectsMigrated,
+        objectsSkipped: result.objectsSkipped,
+        bytesMigrated: result.bytesMigrated,
+        systemQuotaDeltaBytes: result.systemQuotaDeltaBytes,
+        cleanupScheduledCount: result.cleanupScheduledCount,
+      };
+    },
+    onCopyObjectsAcrossScopes: async (params) => {
+      const db = router.getDb();
+      if (!db) {
+        throw new StorageRouterError(
+          'Plugin-Datenbank ist nicht an StorageDriverRouter gebunden.',
+          'DB_NOT_BOUND',
+          503
+        );
+      }
+      const src = parseOwnerScope(params.sourceOwnerScope);
+      const dst = parseOwnerScope(params.targetOwnerScope);
+      const result = await copyObjectsAcrossScopes({
+        sourceScopeType: src.scopeType,
+        sourceTargetId: src.targetId,
+        targetScopeType: dst.scopeType,
+        targetTargetId: dst.targetId,
+        items: params.items,
+        targetNodeId: params.targetNodeId,
+        db,
+        router,
+        coreAdmin: params.coreAdmin,
+      });
+      return {
+        sourceOwnerScope: result.sourceOwnerScope,
+        targetOwnerScope: result.targetOwnerScope,
+        targetQualifiedNodeId: result.targetQualifiedNodeId,
+        objectsCopied: result.objectsCopied,
+        bytesCopied: result.bytesCopied,
+        targetSystemQuotaDeltaBytes: result.targetSystemQuotaDeltaBytes,
+      };
+    },
+  });
+
   const storageProvider = router.createProviderAdapter();
 
-  const handleRequest = async (
+  async function handleRequest(
     req: PluginBackendAnfrage,
     ctx: PluginBackendKontext
-  ): Promise<PluginBackendAntwort> => {
-    // Kontext für StorageProviderAdapter- & Self-Service-Delegation aktuell halten
+  ): Promise<PluginBackendAntwort> {
     router.bindContext({
       db: ctx.db,
       storageDrivers: ctx.coreAdmin?.storageDrivers ?? router.getDriversScope(),
@@ -158,17 +338,64 @@ export function createStorageBackendPlugin(
 
     try {
       // ======================================================================
-      // Self-Service-BYO-Storage & Club-Team-Quotas (`user`- und `club`-Scope)
+      // Self-Service-Routen (`user`- und `space`-Scope, keine Sysadmin-Pflicht)
       // ======================================================================
       if (path === '/self-service' || path.startsWith('/self-service/')) {
         const selfScope = resolveSelfServiceContext(req, ctx);
 
+        // ---- GET /self-service/overview ----
         if (method === 'GET' && path === '/self-service/overview') {
-          const overview = await buildSelfServiceOverview({ scope: selfScope, router });
+          const overview = await buildSelfServiceOverview({
+            scope: selfScope,
+            db: ctx.db,
+            router,
+          });
           return { status: 200, body: overview };
         }
 
-        if (method === 'POST' && path === '/self-service/test') {
+        // ---- GET /self-service/locations ----
+        if (method === 'GET' && path === '/self-service/locations') {
+          const limitRaw = Number(req.query?.limit ?? 250);
+          const locations = await listSelfServiceLocations({
+            scope: selfScope,
+            db: ctx.db,
+            router,
+            qualifiedNodeId: queryStringParam(req.query, 'nodeId'),
+            pluginId: queryStringParam(req.query, 'pluginId'),
+            entityUri: queryStringParam(req.query, 'entityUri'),
+            prefix: queryStringParam(req.query, 'prefix'),
+            search: queryStringParam(req.query, 'search'),
+            limit: Number.isFinite(limitRaw) ? limitRaw : 250,
+          });
+          return { status: 200, body: locations };
+        }
+
+        // ---- POST /self-service/migrate-objects ----
+        if (method === 'POST' && path === '/self-service/migrate-objects') {
+          const body = asBodyObject(req.body);
+          const objectKeys = Array.isArray(body.objectKeys)
+            ? body.objectKeys.filter((k): k is string => typeof k === 'string')
+            : undefined;
+          const prefix = typeof body.prefix === 'string' ? body.prefix : undefined;
+          const entityUri = typeof body.entityUri === 'string' ? body.entityUri : undefined;
+          const cleanupDelayMinutes = validateCleanupDelayMinutes(body.cleanupDelayMinutes, 0);
+
+          const result = await migrateSelfServiceObjects({
+            scope: selfScope,
+            objectKeys,
+            prefix,
+            entityUri,
+            targetNodeId: body.targetNodeId ?? body.targetQualifiedNodeId,
+            cleanupDelayMinutes,
+            db: ctx.db,
+            router,
+            coreAdmin: ctx.coreAdmin,
+          });
+          return { status: 200, body: result };
+        }
+
+        // ---- POST /self-service/nodes/test ----
+        if (method === 'POST' && path === '/self-service/nodes/test') {
           const body = asBodyObject(req.body);
           const config = asBodyObject(body.config);
           const result = await testSelfServiceNodeConfig({
@@ -180,6 +407,7 @@ export function createStorageBackendPlugin(
           return { status: 200, body: result };
         }
 
+        // ---- POST /self-service/nodes ----
         if (method === 'POST' && path === '/self-service/nodes') {
           const body = asBodyObject(req.body);
           const config = asBodyObject(body.config);
@@ -194,25 +422,45 @@ export function createStorageBackendPlugin(
           return { status: 201, body: { node } };
         }
 
-        const selfDeleteMatch = path.match(/^\/self-service\/nodes\/([^/]+)$/);
-        if (method === 'DELETE' && selfDeleteMatch) {
-          const qualifiedNodeId = decodeURIComponent(selfDeleteMatch[1]);
+        // ---- PUT /self-service/nodes/:driverId/:nodeId ----
+        const selfNodeMatch = path.match(/^\/self-service\/nodes\/([^/]+)\/([^/]+)$/);
+        if (method === 'PUT' && selfNodeMatch) {
+          const body = asBodyObject(req.body);
+          const config = asBodyObject(body.config);
+          const driverId = decodeURIComponent(selfNodeMatch[1]);
+          const nodeId = decodeURIComponent(selfNodeMatch[2]);
+          const node = await upsertSelfServiceNode({
+            scope: selfScope,
+            driverId,
+            nodeId,
+            label: body.label,
+            config,
+            router,
+          });
+          return { status: 200, body: { node } };
+        }
+
+        // ---- DELETE /self-service/nodes/:driverId/:nodeId ----
+        if (method === 'DELETE' && selfNodeMatch) {
+          const driverId = validateDriverId(decodeURIComponent(selfNodeMatch[1]));
+          const nodeId = validateNodeIdSegment(decodeURIComponent(selfNodeMatch[2]));
           const result = await deleteSelfServiceNode({
             scope: selfScope,
-            qualifiedNodeId,
+            qualifiedNodeId: formatQualifiedNodeId(driverId, nodeId),
+            db: ctx.db,
             router,
           });
           return { status: 200, body: result };
         }
 
+        // ---- POST /self-service/activate ----
         if (method === 'POST' && path === '/self-service/activate') {
           const body = asBodyObject(req.body);
-          const targetQualifiedNodeId = body.targetQualifiedNodeId ?? body.nodeId ?? 'default';
-          const migrateExisting = body.migrateExisting === true;
+          const migrateExisting = body.migrateExisting !== false;
           const cleanupDelayMinutes = validateCleanupDelayMinutes(body.cleanupDelayMinutes, 60);
           const result = await activateSelfServiceNode({
             scope: selfScope,
-            targetQualifiedNodeId,
+            targetQualifiedNodeId: body.targetNodeId ?? body.targetQualifiedNodeId,
             migrateExisting,
             cleanupDelayMinutes,
             isSysadmin: Boolean(ctx.user?.istSysadmin),
@@ -223,192 +471,165 @@ export function createStorageBackendPlugin(
           return { status: 200, body: result };
         }
 
-        // ---- Club-Scope: Team-Unterkontingente (Issue #1 / Handshake 2.5) ----
-        if (method === 'GET' && path === '/self-service/teams') {
-          if (selfScope.scopeType !== 'club') {
+        // ---- GET /self-service/child-spaces (Space-Self-Service: direkte Unter-Spaces) ----
+        if (method === 'GET' && path === '/self-service/child-spaces') {
+          if (selfScope.scopeType !== 'space') {
             return {
               status: 403,
               body: {
-                fehler: 'Team-Unterkontingente sind nur im Vereinskontext verfügbar.',
-                code: 'CLUB_SCOPE_REQUIRED',
+                fehler: 'Unter-Space-Kontingente sind nur im Space-Kontext verfügbar.',
+                code: 'SPACE_SCOPE_REQUIRED',
               },
             };
           }
-          if (!ctx.coreAdmin?.storageQuota?.listTeamStorages) {
-            return {
-              status: 501,
-              body: {
-                fehler:
-                  'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.listTeamStorages` noch nicht.',
-                code: 'CORE_FEATURE_UNAVAILABLE',
-              },
-            };
+          if (!ctx.coreAdmin?.storageQuota?.listChildSpaceStorages) {
+            return { status: 200, body: { childSpaces: [], supported: false } };
           }
-          const rawTeams = await ctx.coreAdmin.storageQuota.listTeamStorages(selfScope.targetId);
-          const teams: TeamStorageOverviewDTO[] = rawTeams.map((t) => ({
-            teamId: t.teamId,
-            clubId: t.clubId,
-            slug: t.slug,
-            name: t.name,
-            status: t.status,
-            quotaBytes: t.speicher.quotaBytes,
-            usedBytes: t.speicher.usedBytes,
-            softLimitPercent: t.speicher.softLimitPercent,
-            auslastungProzent: t.speicher.auslastungProzent,
-            softLimitErreicht: t.speicher.softLimitErreicht,
-            hardLimitErreicht: t.speicher.hardLimitErreicht,
+          const entries = await ctx.coreAdmin.storageQuota.listChildSpaceStorages(
+            selfScope.targetId
+          );
+          const childSpaces: ChildSpaceStorageOverviewDTO[] = entries.map((entry) => ({
+            spaceId: entry.spaceId,
+            parentSpaceId: entry.parentSpaceId,
+            rootSpaceId: entry.rootSpaceId,
+            depth: entry.depth,
+            slug: entry.slug,
+            name: entry.name,
+            kind: entry.kind,
+            status: entry.status,
+            storageMode: entry.storageMode,
+            nodeId: entry.speicher.nodeId,
+            quotaBytes: entry.speicher.quotaBytes,
+            usedBytes: entry.speicher.usedBytes,
+            softLimitPercent: entry.speicher.softLimitPercent,
+            auslastungProzent: entry.speicher.auslastungProzent,
+            softLimitErreicht: entry.speicher.softLimitErreicht,
+            hardLimitErreicht: entry.speicher.hardLimitErreicht,
           }));
-          return { status: 200, body: { teams } };
+          return { status: 200, body: { childSpaces, supported: true } };
         }
 
-        const selfTeamQuotaMatch = path.match(/^\/self-service\/teams\/([^/]+)\/quota$/);
-        if (method === 'PUT' && selfTeamQuotaMatch) {
-          if (selfScope.scopeType !== 'club') {
+        // ---- PUT /self-service/child-spaces/:childSpaceId/quota ----
+        const selfChildQuotaMatch = path.match(/^\/self-service\/child-spaces\/([^/]+)\/quota$/);
+        if (method === 'PUT' && selfChildQuotaMatch) {
+          if (selfScope.scopeType !== 'space') {
             return {
               status: 403,
               body: {
-                fehler: 'Team-Unterkontingente können nur im Vereinskontext bearbeitet werden.',
-                code: 'CLUB_SCOPE_REQUIRED',
+                fehler: 'Unter-Space-Kontingente können nur im Space-Kontext geändert werden.',
+                code: 'SPACE_SCOPE_REQUIRED',
               },
             };
           }
-          if (!ctx.coreAdmin?.storageQuota?.setTeamQuota || !ctx.coreAdmin?.storageQuota?.listTeamStorages) {
+          assertSelfServiceWritable(selfScope);
+          if (!ctx.coreAdmin?.storageQuota?.setSpaceQuota) {
             return {
               status: 501,
               body: {
                 fehler:
-                  'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.setTeamQuota` noch nicht.',
+                  'Core unterstützt `storageQuota.setSpaceQuota` nicht oder Capability fehlt.',
                 code: 'CORE_FEATURE_UNAVAILABLE',
               },
             };
           }
-          const teamId = validateTeamId(decodeURIComponent(selfTeamQuotaMatch[1]));
-          const clubTeams = await ctx.coreAdmin.storageQuota.listTeamStorages(selfScope.targetId);
-          if (!clubTeams.some((t) => t.teamId === teamId)) {
+          const childSpaceId = validateSpaceId(decodeURIComponent(selfChildQuotaMatch[1]));
+          const childList = await ctx.coreAdmin.storageQuota.listChildSpaceStorages(
+            selfScope.targetId
+          );
+          const belongsToParent = childList.some((c) => c.spaceId === childSpaceId);
+          if (!belongsToParent) {
             return {
-              status: 404,
+              status: 403,
               body: {
-                fehler: `Team '${teamId}' wurde in diesem Verein nicht gefunden.`,
-                code: 'TEAM_NOT_FOUND',
+                fehler: 'Dieser Unter-Space gehört nicht direkt zum aktuellen Space.',
+                code: 'CHILD_SPACE_MISMATCH',
               },
             };
           }
-          const validated = validateTeamQuotaParams(asBodyObject(req.body));
-          const speicher = await ctx.coreAdmin.storageQuota.setTeamQuota(teamId, {
+
+          const validated = validateSpaceQuotaParams(asBodyObject(req.body), { allowZero: true });
+          const updated = await ctx.coreAdmin.storageQuota.setSpaceQuota(childSpaceId, {
             quotaBytes: validated.quotaBytes,
             softLimitPercent: validated.softLimitPercent,
           });
-          if (!speicher) {
+          if (!updated) {
             return {
               status: 404,
-              body: { fehler: `Team '${teamId}' wurde nicht gefunden.`, code: 'TEAM_NOT_FOUND' },
+              body: { fehler: `Unter-Space '${childSpaceId}' wurde nicht gefunden.`, code: 'SPACE_NOT_FOUND' },
             };
           }
-          return { status: 200, body: { teamId, speicher } };
+          return { status: 200, body: { speicher: updated } };
         }
 
         return {
           status: 404,
-          body: { fehler: `Unbekannter Self-Service-Endpunkt: ${method} ${path}`, code: 'NOT_FOUND' },
-        };
-      }
-
-      // ======================================================================
-      // Strikte System-Scope- & Sysadmin-Prüfung auf allen Admin-Endpunkten
-      // ======================================================================
-      if (req.scope !== 'system' || !ctx.user?.istSysadmin) {
-        return {
-          status: 403,
           body: {
-            fehler: 'Zugriff verweigert: Nur Sysadmins im System-Scope dürfen Storage-Verwaltungsrouten aufrufen.',
-            code: 'SYSADMIN_REQUIRED',
+            fehler: `Unbekannter Self-Service-Endpunkt: ${method} ${path}`,
+            code: 'ROUTE_NOT_FOUND',
           },
         };
       }
 
+      // ======================================================================
+      // System-Admin-Routen (`system`-Scope, strikt Sysadmin)
+      // ======================================================================
+      const sysadminErr = requireSysadmin(ctx);
+      if (sysadminErr) return sysadminErr;
+
       // ---- GET /status ----
       if (method === 'GET' && path === '/status') {
-        const [drivers, allNodes, cleanupCounts, policy] = await Promise.all([
-          Promise.resolve(router.listDrivers()),
-          router.listAllNodes(),
+        const [{ drivers, nodes }, cleanupCounts, policy] = await Promise.all([
+          buildDriversOverview(router),
           countCleanupQueue(ctx.db),
           getQuotaPolicy(ctx.db, ctx.coreAdmin),
         ]);
 
-        const status: PluginStatusDTO = {
+        const capabilities: CapabilityStatusDTO[] = RELEVANT_CAPABILITIES.map((cap) => ({
+          capability: cap,
+          approved: ctx.hasApprovedCapability(cap),
+        }));
+
+        const systemNodes = nodes.filter((n) => !n.ownerScope || n.ownerScope === 'system');
+        const body: PluginStatusDTO = {
           pluginId: manifest.id,
           version: manifest.version,
           providerId: storageProvider.providerId,
-          capabilities: TRACKED_CAPABILITIES.map((capability) => ({
-            capability,
-            approved: ctx.hasApprovedCapability(capability),
-          })),
+          capabilities,
           registeredDriverCount: drivers.length,
-          registeredNodeCount: allNodes.length,
-          activeNodeCount: allNodes.filter((n) => n.status === 'ACTIVE').length,
+          registeredNodeCount: systemNodes.length,
+          activeNodeCount: systemNodes.filter((n) => n.status === 'ACTIVE').length,
           dueCleanupCount: cleanupCounts.dueCount,
           totalCleanupCount: cleanupCounts.totalCount,
           defaultQualifiedNodeId: policy.defaultQualifiedNodeId,
           defaultQuotaBytes: policy.defaultQuotaBytes ?? DEFAULT_QUOTA_BYTES,
           defaultSoftLimitPercent: policy.defaultSoftLimitPercent,
         };
-
-        return { status: 200, body: status };
+        return { status: 200, body };
       }
 
       // ---- GET /drivers ----
       if (method === 'GET' && path === '/drivers') {
-        const registeredDrivers = router.listDrivers();
-        const policy = await getQuotaPolicy(ctx.db, ctx.coreAdmin);
-
-        const driversOverview: DriverOverviewDTO[] = await Promise.all(
-          registeredDrivers.map(async (info) => {
-            const adapter = router.getDriver(info.driverId);
-            if (!adapter) {
-              return {
-                ...info,
-                nodes: [],
-                error: 'Driver-Instanz derzeit nicht gebunden.',
-              };
-            }
-            try {
-              const nodes = await adapter.listNodes();
-              return {
-                ...info,
-                supportsSelfService: Boolean(adapter.supportsSelfService ?? info.supportsSelfService),
-                ...(adapter.configSchema ?? info.configSchema
-                  ? { configSchema: adapter.configSchema ?? info.configSchema }
-                  : {}),
-                nodes,
-              };
-            } catch (err) {
-              return {
-                ...info,
-                nodes: [],
-                error: err instanceof Error ? err.message : 'Fehler beim Abrufen der Nodes.',
-              };
-            }
-          })
-        );
-
-        const aggregatedNodes: StorageDriverNodeDescriptor[] = driversOverview.flatMap(
-          (d) => d.nodes
-        );
-
-        const payload: DriversOverviewResponseDTO = {
-          drivers: driversOverview,
-          nodes: aggregatedNodes,
-          defaultQualifiedNodeId: policy.defaultQualifiedNodeId,
+        const [{ drivers, nodes }, policy] = await Promise.all([
+          buildDriversOverview(router),
+          getQuotaPolicy(ctx.db, ctx.coreAdmin),
+        ]);
+        return {
+          status: 200,
+          body: {
+            drivers,
+            nodes,
+            defaultQualifiedNodeId: policy.defaultQualifiedNodeId,
+          },
         };
-
-        return { status: 200, body: payload };
       }
 
-      // ---- POST /drivers/:driverId/nodes/:nodeId/health ----
-      const driverHealthMatch = path.match(/^\/drivers\/([^/]+)\/nodes\/([^/]+)\/health$/);
-      if (method === 'POST' && driverHealthMatch) {
-        const driverId = validateDriverId(decodeURIComponent(driverHealthMatch[1]));
-        const nodeId = validateNodeIdSegment(decodeURIComponent(driverHealthMatch[2]));
+      // ---- GET /drivers/:driverId/nodes/:nodeId/health ----
+      const nodeHealthMatch = path.match(/^\/drivers\/([^/]+)\/nodes\/([^/]+)\/health$/);
+      if (method === 'GET' && nodeHealthMatch) {
+        const driverId = validateDriverId(decodeURIComponent(nodeHealthMatch[1]));
+        const nodeId = validateNodeIdSegment(decodeURIComponent(nodeHealthMatch[2]));
+        const qualifiedNodeId = formatQualifiedNodeId(driverId, nodeId);
+
         const driver = router.getDriver(driverId);
         if (!driver) {
           return {
@@ -420,40 +641,28 @@ export function createStorageBackendPlugin(
           };
         }
 
-        const startedAt = Date.now();
-        try {
-          const check = await driver.healthCheck(nodeId);
-          const result: DriverNodeHealthDTO = {
+        const check = await driver.healthCheck(nodeId);
+        return {
+          status: 200,
+          body: {
             driverId,
             nodeId,
-            qualifiedNodeId: formatQualifiedNodeId(driverId, nodeId),
+            qualifiedNodeId,
             ok: check.ok,
             nachricht: check.nachricht,
-            latencyMs: check.latencyMs ?? Math.max(1, Date.now() - startedAt),
+            latencyMs: check.latencyMs,
             checkedAt: new Date().toISOString(),
-          };
-          return { status: 200, body: result };
-        } catch (err) {
-          const result: DriverNodeHealthDTO = {
-            driverId,
-            nodeId,
-            qualifiedNodeId: formatQualifiedNodeId(driverId, nodeId),
-            ok: false,
-            nachricht: err instanceof Error ? err.message : 'Health-Check fehlgeschlagen.',
-            latencyMs: Math.max(1, Date.now() - startedAt),
-            checkedAt: new Date().toISOString(),
-          };
-          return { status: 200, body: result };
-        }
+          },
+        };
       }
 
-      // ---- GET /quota-policy (Vereine) ----
+      // ---- GET /quota-policy (Spaces) ----
       if (method === 'GET' && path === '/quota-policy') {
         const policy = await getQuotaPolicy(ctx.db, ctx.coreAdmin);
         return { status: 200, body: policy };
       }
 
-      // ---- PUT /quota-policy (Vereine) ----
+      // ---- PUT /quota-policy (Spaces) ----
       if (method === 'PUT' && path === '/quota-policy') {
         const capErr = requireCapability(ctx, 'core:storage-quota-manage');
         if (capErr) return capErr;
@@ -526,48 +735,89 @@ export function createStorageBackendPlugin(
         }
 
         const body = asBodyObject(req.body);
-        const rawClubIds = Array.isArray(body.clubIds)
-          ? body.clubIds.map((id) => validateClubId(id))
+        const rawSpaceIds = Array.isArray(body.spaceIds)
+          ? body.spaceIds.map((id) => validateSpaceId(id))
           : undefined;
-        const result = await applyDefaultQuotaToClubs(ctx.db, rawClubIds, ctx.coreAdmin);
+        const result = await applyDefaultQuotaToSpaces(ctx.db, rawSpaceIds, ctx.coreAdmin);
         return { status: 200, body: result };
       }
 
-      // ---- GET /clubs ----
-      if (method === 'GET' && path === '/clubs') {
-        if (!ctx.coreAdmin?.org?.listClubs) {
+      // ---- GET /spaces ----
+      if (method === 'GET' && path === '/spaces') {
+        if (!ctx.coreAdmin?.org?.listSpaces) {
           return {
             status: 404,
             body: {
-              fehler: 'Vereinsliste ist über /api/v2/admin/system/clubs-storage abrufbar.',
+              fehler: 'Space-Liste ist über /api/v3/admin/system/spaces-storage abrufbar.',
               code: 'ORG_SCOPE_UNAVAILABLE',
             },
           };
         }
-        const [clubs, explicitIds] = await Promise.all([
-          ctx.coreAdmin.org.listClubs(),
-          getExplicitUnlimitedClubIds(ctx.db),
+        const [spaces, explicitIds] = await Promise.all([
+          ctx.coreAdmin.org.listSpaces({ includeArchived: true }),
+          getExplicitUnlimitedSpaceIds(ctx.db),
         ]);
         const explicitSet = new Set(explicitIds);
-        const overview: ClubStorageOverviewDTO[] = clubs.map((club) => ({
-          id: club.id,
-          slug: club.slug,
-          name: club.name,
-          nodeId: club.speicher.nodeId,
-          quotaBytes: club.speicher.quotaBytes,
-          usedBytes: club.speicher.usedBytes,
-          softLimitPercent: club.speicher.softLimitPercent,
-          auslastungProzent: club.speicher.auslastungProzent,
-          softLimitErreicht: club.speicher.softLimitErreicht,
-          hardLimitErreicht: club.speicher.hardLimitErreicht,
-          explicitUnlimited: club.speicher.quotaBytes === null && explicitSet.has(club.id),
+        const overview: SpaceStorageOverviewDTO[] = spaces.map((space) => ({
+          id: space.id,
+          parentSpaceId: space.parentSpaceId,
+          rootSpaceId: space.rootSpaceId,
+          depth: space.depth,
+          slug: space.slug,
+          name: space.name,
+          kind: space.kind,
+          status: space.status,
+          storageMode: space.storageMode,
+          inheritedPoolSpaceId: space.speicher.geerbterPoolSpaceId ?? null,
+          nodeId: space.speicher.nodeId,
+          istByoNode: space.speicher.istByoNode,
+          quotaBytes: space.speicher.quotaBytes,
+          usedBytes: space.speicher.usedBytes,
+          softLimitPercent: space.speicher.softLimitPercent,
+          auslastungProzent: space.speicher.auslastungProzent,
+          softLimitErreicht: space.speicher.softLimitErreicht,
+          hardLimitErreicht: space.speicher.hardLimitErreicht,
+          explicitUnlimited: space.speicher.quotaBytes === null && explicitSet.has(space.id),
         }));
-        return { status: 200, body: { clubs: overview } };
+        return { status: 200, body: { spaces: overview } };
       }
 
-      // ---- PUT /clubs/:clubId/quota ----
-      const clubQuotaMatch = path.match(/^\/clubs\/([^/]+)\/quota$/);
-      if (method === 'PUT' && clubQuotaMatch) {
+      // ---- GET /spaces/:spaceId/storage ----
+      const spaceStorageMatch = path.match(/^\/spaces\/([^/]+)\/storage$/);
+      if (method === 'GET' && spaceStorageMatch) {
+        if (!ctx.coreAdmin?.storageQuota) {
+          return {
+            status: 403,
+            body: {
+              fehler: 'Core-Admin-Scope `storageQuota` ist nicht verfügbar.',
+              code: 'CAPABILITY_REQUIRED',
+            },
+          };
+        }
+        const spaceId = validateSpaceId(decodeURIComponent(spaceStorageMatch[1]));
+        const [speicher, explicitIds] = await Promise.all([
+          ctx.coreAdmin.storageQuota.getSpaceStorage(spaceId),
+          getExplicitUnlimitedSpaceIds(ctx.db),
+        ]);
+        if (!speicher) {
+          return {
+            status: 404,
+            body: { fehler: `Space '${spaceId}' wurde nicht gefunden.`, code: 'SPACE_NOT_FOUND' },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            spaceId,
+            speicher,
+            explicitUnlimited: speicher.quotaBytes === null && explicitIds.includes(spaceId),
+          },
+        };
+      }
+
+      // ---- PUT /spaces/:spaceId/quota ----
+      const spaceQuotaMatch = path.match(/^\/spaces\/([^/]+)\/quota$/);
+      if (method === 'PUT' && spaceQuotaMatch) {
         const capErr = requireCapability(ctx, 'core:storage-quota-manage');
         if (capErr) return capErr;
         if (!ctx.coreAdmin?.storageQuota) {
@@ -580,15 +830,15 @@ export function createStorageBackendPlugin(
           };
         }
 
-        const clubId = validateClubId(decodeURIComponent(clubQuotaMatch[1]));
-        const validated = validateClubQuotaParams(asBodyObject(req.body));
-        const result = await setClubQuotaWithOverride(ctx.db, clubId, validated, ctx.coreAdmin);
+        const spaceId = validateSpaceId(decodeURIComponent(spaceQuotaMatch[1]));
+        const validated = validateSpaceQuotaParams(asBodyObject(req.body), { allowZero: true });
+        const result = await setSpaceQuotaWithOverride(ctx.db, spaceId, validated, ctx.coreAdmin);
         return { status: 200, body: result };
       }
 
-      // ---- POST /clubs/:clubId/reconcile ----
-      const clubReconcileMatch = path.match(/^\/clubs\/([^/]+)\/reconcile$/);
-      if (method === 'POST' && clubReconcileMatch) {
+      // ---- POST /spaces/:spaceId/reconcile ----
+      const spaceReconcileMatch = path.match(/^\/spaces\/([^/]+)\/reconcile$/);
+      if (method === 'POST' && spaceReconcileMatch) {
         const capErr = requireCapability(ctx, 'core:storage-quota-manage');
         if (capErr) return capErr;
         if (!ctx.coreAdmin?.storageQuota) {
@@ -601,15 +851,15 @@ export function createStorageBackendPlugin(
           };
         }
 
-        const clubId = validateClubId(decodeURIComponent(clubReconcileMatch[1]));
+        const spaceId = validateSpaceId(decodeURIComponent(spaceReconcileMatch[1]));
         const body = asBodyObject(req.body);
         const nodeIdOverride =
           typeof body.nodeId === 'string' && body.nodeId.trim().length > 0
             ? validateQualifiedNodeId(body.nodeId)
             : undefined;
 
-        const result = await reconcileClubStorageUsage({
-          clubId,
+        const result = await reconcileSpaceStorageUsage({
+          spaceId,
           nodeIdOverride,
           db: ctx.db,
           router,
@@ -618,9 +868,9 @@ export function createStorageBackendPlugin(
         return { status: 200, body: result };
       }
 
-      // ---- PUT /clubs/:clubId/node ----
-      const clubNodeMatch = path.match(/^\/clubs\/([^/]+)\/node$/);
-      if (method === 'PUT' && clubNodeMatch) {
+      // ---- PUT /spaces/:spaceId/node ----
+      const spaceNodeMatch = path.match(/^\/spaces\/([^/]+)\/node$/);
+      if (method === 'PUT' && spaceNodeMatch) {
         const capErr = requireCapability(ctx, 'core:storage-nodes-manage');
         if (capErr) return capErr;
         if (!ctx.coreAdmin?.storageNodes) {
@@ -633,37 +883,56 @@ export function createStorageBackendPlugin(
           };
         }
 
-        const clubId = validateClubId(decodeURIComponent(clubNodeMatch[1]));
+        const spaceId = validateSpaceId(decodeURIComponent(spaceNodeMatch[1]));
+        const ownerScope = formatOwnerScope('space', spaceId);
         const body = asBodyObject(req.body);
-        const rawTarget = body.qualifiedNodeId ?? body.nodeId;
-        const qualifiedNodeId = validateQualifiedNodeId(rawTarget);
+        const qualifiedNodeId = validateQualifiedNodeId(body.nodeId);
 
+        const allNodes = await router.listAllNodes();
         const resolved = await router.resolveDriverAndNode(qualifiedNodeId);
-        const speicher = await ctx.coreAdmin.storageNodes.assignClubNode(
-          clubId,
+        const descriptor = allNodes.find((n) => n.qualifiedNodeId === resolved.qualifiedNodeId);
+        if (descriptor && descriptor.status !== 'ACTIVE') {
+          return {
+            status: 409,
+            body: {
+              fehler: `Node '${descriptor.qualifiedNodeId}' ist nicht aktiv (Status: ${descriptor.status}).`,
+              code: 'TARGET_NODE_NOT_ACTIVE',
+            },
+          };
+        }
+        if (
+          descriptor &&
+          descriptor.ownerScope &&
+          descriptor.ownerScope !== 'system' &&
+          descriptor.ownerScope !== ownerScope
+        ) {
+          return {
+            status: 403,
+            body: {
+              fehler: `Node '${descriptor.qualifiedNodeId}' gehört zum Scope '${descriptor.ownerScope}' und darf nicht '${ownerScope}' zugewiesen werden.`,
+              code: 'STORAGE_NODE_SCOPE_MISMATCH',
+            },
+          };
+        }
+
+        const updated = await ctx.coreAdmin.storageNodes.assignSpaceNode(
+          spaceId,
           resolved.qualifiedNodeId
         );
-        if (!speicher) {
+        if (!updated) {
           return {
             status: 404,
-            body: { fehler: `Verein '${clubId}' wurde nicht gefunden.`, code: 'CLUB_NOT_FOUND' },
+            body: { fehler: `Space '${spaceId}' wurde nicht gefunden.`, code: 'SPACE_NOT_FOUND' },
           };
         }
-        return {
-          status: 200,
-          body: {
-            clubId,
-            qualifiedNodeId: resolved.qualifiedNodeId,
-            speicher,
-          },
-        };
+        return { status: 200, body: { speicher: updated, qualifiedNodeId: resolved.qualifiedNodeId } };
       }
 
-      // ---- POST /clubs/:clubId/migrate ----
-      const clubMigrateMatch = path.match(/^\/clubs\/([^/]+)\/migrate$/);
-      if (method === 'POST' && clubMigrateMatch) {
-        const capErr = requireCapability(ctx, 'core:storage-nodes-manage');
-        if (capErr) return capErr;
+      // ---- POST /spaces/:spaceId/migrate-node ----
+      const spaceMigrateMatch = path.match(/^\/spaces\/([^/]+)\/migrate-node$/);
+      if (method === 'POST' && spaceMigrateMatch) {
+        const capNodesErr = requireCapability(ctx, 'core:storage-nodes-manage');
+        if (capNodesErr) return capNodesErr;
         if (!ctx.coreAdmin?.storageNodes) {
           return {
             status: 403,
@@ -674,16 +943,16 @@ export function createStorageBackendPlugin(
           };
         }
 
-        const clubId = validateClubId(decodeURIComponent(clubMigrateMatch[1]));
+        const spaceId = validateSpaceId(decodeURIComponent(spaceMigrateMatch[1]));
         const body = asBodyObject(req.body);
-        const targetQualifiedNodeId = validateQualifiedNodeId(
+        const targetNodeId = validateQualifiedNodeId(
           body.targetQualifiedNodeId ?? body.targetNodeId
         );
         const cleanupDelayMinutes = validateCleanupDelayMinutes(body.cleanupDelayMinutes, 60);
 
-        const result = await migrateClubBetweenNodes({
-          clubId,
-          targetQualifiedNodeId,
+        const result = await migrateSpaceBetweenNodes({
+          spaceId,
+          targetQualifiedNodeId: targetNodeId,
           cleanupDelayMinutes,
           db: ctx.db,
           router,
@@ -692,94 +961,76 @@ export function createStorageBackendPlugin(
         return { status: 200, body: result };
       }
 
-      // ---- GET /clubs/:clubId/teams (Sysadmin: Team-Unterkontingente eines Vereins) ----
-      const clubTeamsMatch = path.match(/^\/clubs\/([^/]+)\/teams$/);
-      if (method === 'GET' && clubTeamsMatch) {
-        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
-        if (capErr) return capErr;
-        if (!ctx.coreAdmin?.storageQuota?.listTeamStorages) {
-          return {
-            status: 501,
-            body: {
-              fehler:
-                'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.listTeamStorages` noch nicht.',
-              code: 'CORE_FEATURE_UNAVAILABLE',
+      // ---- GET /spaces/:spaceId/locations ----
+      const spaceLocationsMatch = path.match(/^\/spaces\/([^/]+)\/locations$/);
+      if (method === 'GET' && spaceLocationsMatch) {
+        const spaceId = validateSpaceId(decodeURIComponent(spaceLocationsMatch[1]));
+        const ownerScope = formatOwnerScope('space', spaceId);
+        const [allNodes, speicher] = await Promise.all([
+          router.listAllNodes(),
+          ctx.coreAdmin?.storageQuota?.getSpaceStorage(spaceId) ?? Promise.resolve(null),
+        ]);
+        const labelMap = new Map(allNodes.map((n) => [n.qualifiedNodeId, n.label]));
+        const limitRaw = Number(req.query?.limit ?? 250);
+        const [locations, pools] = await Promise.all([
+          listObjectLocations(
+            ctx.db,
+            {
+              ownerScope,
+              qualifiedNodeId: queryStringParam(req.query, 'nodeId'),
+              pluginId: queryStringParam(req.query, 'pluginId'),
+              entityUri: queryStringParam(req.query, 'entityUri'),
+              prefix: queryStringParam(req.query, 'prefix'),
+              search: queryStringParam(req.query, 'search'),
+              limit: Number.isFinite(limitRaw) ? limitRaw : 250,
             },
-          };
-        }
-        const clubId = validateClubId(decodeURIComponent(clubTeamsMatch[1]));
-        const rawTeams = await ctx.coreAdmin.storageQuota.listTeamStorages(clubId);
-        const teams: TeamStorageOverviewDTO[] = rawTeams.map((t) => ({
-          teamId: t.teamId,
-          clubId: t.clubId,
-          slug: t.slug,
-          name: t.name,
-          status: t.status,
-          quotaBytes: t.speicher.quotaBytes,
-          usedBytes: t.speicher.usedBytes,
-          softLimitPercent: t.speicher.softLimitPercent,
-          auslastungProzent: t.speicher.auslastungProzent,
-          softLimitErreicht: t.speicher.softLimitErreicht,
-          hardLimitErreicht: t.speicher.hardLimitErreicht,
-        }));
-        return { status: 200, body: { teams } };
+            labelMap
+          ),
+          buildScopePoolsSummary({
+            ownerScope,
+            activeNodeId: speicher?.nodeId ?? 'default',
+            inheritedPoolSpaceId: speicher?.geerbterPoolSpaceId ?? null,
+            allNodes,
+            db: ctx.db,
+            router,
+          }),
+        ]);
+        return {
+          status: 200,
+          body: {
+            ownerScope,
+            locations,
+            pools,
+            totalObjects: locations.length,
+            totalBytes: locations.reduce((acc, item) => acc + item.sizeBytes, 0),
+          },
+        };
       }
 
-      // ---- PUT /teams/:teamId/quota (Sysadmin: Team-Unterkontingent setzen) ----
-      const teamQuotaMatch = path.match(/^\/teams\/([^/]+)\/quota$/);
-      if (method === 'PUT' && teamQuotaMatch) {
-        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
+      // ---- POST /spaces/:spaceId/migrate-objects ----
+      const spaceMigrateObjectsMatch = path.match(/^\/spaces\/([^/]+)\/migrate-objects$/);
+      if (method === 'POST' && spaceMigrateObjectsMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-nodes-manage');
         if (capErr) return capErr;
-        if (!ctx.coreAdmin?.storageQuota?.setTeamQuota) {
-          return {
-            status: 501,
-            body: {
-              fehler:
-                'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.setTeamQuota` noch nicht.',
-              code: 'CORE_FEATURE_UNAVAILABLE',
-            },
-          };
-        }
-        const teamId = validateTeamId(decodeURIComponent(teamQuotaMatch[1]));
-        const validated = validateTeamQuotaParams(asBodyObject(req.body));
-        const speicher = await ctx.coreAdmin.storageQuota.setTeamQuota(teamId, {
-          quotaBytes: validated.quotaBytes,
-          softLimitPercent: validated.softLimitPercent,
-        });
-        if (!speicher) {
-          return {
-            status: 404,
-            body: { fehler: `Team '${teamId}' wurde nicht gefunden.`, code: 'TEAM_NOT_FOUND' },
-          };
-        }
-        return { status: 200, body: { teamId, speicher } };
-      }
 
-      // ---- POST /clubs/:clubId/teams/:teamId/reconcile (Sysadmin: Team-Reconcile) ----
-      const teamReconcileMatch = path.match(/^\/clubs\/([^/]+)\/teams\/([^/]+)\/reconcile$/);
-      if (method === 'POST' && teamReconcileMatch) {
-        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
-        if (capErr) return capErr;
-        if (!ctx.coreAdmin?.storageQuota) {
-          return {
-            status: 403,
-            body: {
-              fehler: 'Core-Admin-Scope `storageQuota` ist nicht verfügbar.',
-              code: 'CAPABILITY_REQUIRED',
-            },
-          };
-        }
-        const clubId = validateClubId(decodeURIComponent(teamReconcileMatch[1]));
-        const teamId = validateTeamId(decodeURIComponent(teamReconcileMatch[2]));
+        const spaceId = validateSpaceId(decodeURIComponent(spaceMigrateObjectsMatch[1]));
         const body = asBodyObject(req.body);
-        const nodeIdOverride =
-          typeof body.nodeId === 'string' && body.nodeId.trim().length > 0
-            ? validateQualifiedNodeId(body.nodeId)
-            : undefined;
-        const result = await reconcileTeamStorageUsage({
-          clubId,
-          teamId,
-          nodeIdOverride,
+        const targetNodeId = validateQualifiedNodeId(
+          body.targetQualifiedNodeId ?? body.targetNodeId
+        );
+        const cleanupDelayMinutes = validateCleanupDelayMinutes(body.cleanupDelayMinutes, 0);
+        const objectKeys = Array.isArray(body.objectKeys)
+          ? body.objectKeys.filter((k): k is string => typeof k === 'string')
+          : undefined;
+
+        const result = await migrateScopeObjects({
+          scopeType: 'space',
+          targetId: spaceId,
+          objectKeys,
+          prefix: typeof body.prefix === 'string' ? body.prefix : undefined,
+          entityUri: typeof body.entityUri === 'string' ? body.entityUri : undefined,
+          targetQualifiedNodeId: targetNodeId,
+          cleanupDelayMinutes,
           db: ctx.db,
           router,
           coreAdmin: ctx.coreAdmin,
@@ -787,32 +1038,34 @@ export function createStorageBackendPlugin(
         return { status: 200, body: result };
       }
 
-      // ---- GET /users (Persoenliche Benutzer-Speicherpools) ----
+      // ======================================================================
+      // Benutzer-Speicherpools (`/users`, `/users/:uuid/*`)
+      // ======================================================================
+
+      // ---- GET /users ----
       if (method === 'GET' && path === '/users') {
-        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
-        if (capErr) return capErr;
         if (!ctx.coreAdmin?.storageQuota?.listUserStorages) {
           return {
             status: 501,
             body: {
               fehler:
-                'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.listUserStorages` noch nicht.',
+                'Benutzer-Speicherpools werden von dieser SidelineOS-Core-Version nicht unterstützt (`storageQuota.listUserStorages` fehlt).',
               code: 'CORE_FEATURE_UNAVAILABLE',
             },
           };
         }
 
-        const [rawUsers, explicitUuids, defaultUserPolicy] = await Promise.all([
+        const [entries, explicitUserUuids] = await Promise.all([
           ctx.coreAdmin.storageQuota.listUserStorages(),
           getExplicitUnlimitedUserUuids(ctx.db),
-          getUserQuotaPolicy(ctx.db, ctx.coreAdmin),
         ]);
-        const explicitSet = new Set(explicitUuids);
-        const users: UserStorageOverviewDTO[] = rawUsers.map((entry) => ({
+        const explicitSet = new Set(explicitUserUuids);
+        const users: UserStorageOverviewDTO[] = entries.map((entry) => ({
           uuid: entry.uuid,
           benutzername: entry.benutzername,
           vollerName: entry.vollerName,
           nodeId: entry.speicher.nodeId,
+          istByoNode: entry.speicher.istByoNode,
           quotaBytes: entry.speicher.quotaBytes,
           usedBytes: entry.speicher.usedBytes,
           softLimitPercent: entry.speicher.softLimitPercent,
@@ -821,27 +1074,17 @@ export function createStorageBackendPlugin(
           hardLimitErreicht: entry.speicher.hardLimitErreicht,
           explicitUnlimited: entry.speicher.quotaBytes === null && explicitSet.has(entry.uuid),
         }));
-
-        return {
-          status: 200,
-          body: {
-            users,
-            defaultUserQuota: defaultUserPolicy,
-          },
-        };
+        return { status: 200, body: { users } };
       }
 
       // ---- GET /users/:userUuid/storage ----
       const userStorageMatch = path.match(/^\/users\/([^/]+)\/storage$/);
       if (method === 'GET' && userStorageMatch) {
-        const capErr = requireCapability(ctx, 'core:storage-quota-manage');
-        if (capErr) return capErr;
         if (!ctx.coreAdmin?.storageQuota?.getUserStorage) {
           return {
             status: 501,
             body: {
-              fehler:
-                'Die laufende SidelineOS-Core-Version unterstützt `storageQuota.getUserStorage` noch nicht.',
+              fehler: 'Core unterstützt `storageQuota.getUserStorage` nicht.',
               code: 'CORE_FEATURE_UNAVAILABLE',
             },
           };
@@ -930,44 +1173,62 @@ export function createStorageBackendPlugin(
           return {
             status: 501,
             body: {
-              fehler:
-                'Die laufende SidelineOS-Core-Version unterstützt `storageNodes.assignUserNode` noch nicht.',
+              fehler: 'Core unterstützt `storageNodes.assignUserNode` nicht.',
               code: 'CORE_FEATURE_UNAVAILABLE',
             },
           };
         }
 
         const userUuid = validateUserUuid(decodeURIComponent(userNodeMatch[1]));
+        const ownerScope = formatOwnerScope('user', userUuid);
         const body = asBodyObject(req.body);
-        const rawTarget = body.qualifiedNodeId ?? body.nodeId;
-        const qualifiedNodeId = validateQualifiedNodeId(rawTarget);
+        const qualifiedNodeId = validateQualifiedNodeId(body.nodeId);
 
+        const allNodes = await router.listAllNodes();
         const resolved = await router.resolveDriverAndNode(qualifiedNodeId);
-        const speicher = await ctx.coreAdmin.storageNodes.assignUserNode(
+        const descriptor = allNodes.find((n) => n.qualifiedNodeId === resolved.qualifiedNodeId);
+        if (descriptor && descriptor.status !== 'ACTIVE') {
+          return {
+            status: 409,
+            body: {
+              fehler: `Node '${descriptor.qualifiedNodeId}' ist nicht aktiv (Status: ${descriptor.status}).`,
+              code: 'TARGET_NODE_NOT_ACTIVE',
+            },
+          };
+        }
+        if (
+          descriptor &&
+          descriptor.ownerScope &&
+          descriptor.ownerScope !== 'system' &&
+          descriptor.ownerScope !== ownerScope
+        ) {
+          return {
+            status: 403,
+            body: {
+              fehler: `Node '${descriptor.qualifiedNodeId}' gehört zum Scope '${descriptor.ownerScope}' und darf nicht '${ownerScope}' zugewiesen werden.`,
+              code: 'STORAGE_NODE_SCOPE_MISMATCH',
+            },
+          };
+        }
+
+        const updated = await ctx.coreAdmin.storageNodes.assignUserNode(
           userUuid,
           resolved.qualifiedNodeId
         );
-        if (!speicher) {
+        if (!updated) {
           return {
             status: 404,
             body: { fehler: `Benutzer '${userUuid}' wurde nicht gefunden.`, code: 'USER_NOT_FOUND' },
           };
         }
-        return {
-          status: 200,
-          body: {
-            userUuid,
-            qualifiedNodeId: resolved.qualifiedNodeId,
-            speicher,
-          },
-        };
+        return { status: 200, body: { speicher: updated, qualifiedNodeId: resolved.qualifiedNodeId } };
       }
 
-      // ---- POST /users/:userUuid/migrate ----
-      const userMigrateMatch = path.match(/^\/users\/([^/]+)\/migrate$/);
+      // ---- POST /users/:userUuid/migrate-node ----
+      const userMigrateMatch = path.match(/^\/users\/([^/]+)\/migrate-node$/);
       if (method === 'POST' && userMigrateMatch) {
-        const capErr = requireCapability(ctx, 'core:storage-nodes-manage');
-        if (capErr) return capErr;
+        const capNodesErr = requireCapability(ctx, 'core:storage-nodes-manage');
+        if (capNodesErr) return capNodesErr;
         if (!ctx.coreAdmin?.storageNodes) {
           return {
             status: 403,
@@ -980,15 +1241,127 @@ export function createStorageBackendPlugin(
 
         const userUuid = validateUserUuid(decodeURIComponent(userMigrateMatch[1]));
         const body = asBodyObject(req.body);
-        const targetQualifiedNodeId = validateQualifiedNodeId(
+        const targetNodeId = validateQualifiedNodeId(
           body.targetQualifiedNodeId ?? body.targetNodeId
         );
         const cleanupDelayMinutes = validateCleanupDelayMinutes(body.cleanupDelayMinutes, 60);
 
         const result = await migrateUserBetweenNodes({
           userUuid,
-          targetQualifiedNodeId,
+          targetQualifiedNodeId: targetNodeId,
           cleanupDelayMinutes,
+          db: ctx.db,
+          router,
+          coreAdmin: ctx.coreAdmin,
+        });
+        return { status: 200, body: result };
+      }
+
+      // ---- GET /users/:userUuid/locations ----
+      const userLocationsMatch = path.match(/^\/users\/([^/]+)\/locations$/);
+      if (method === 'GET' && userLocationsMatch) {
+        const userUuid = validateUserUuid(decodeURIComponent(userLocationsMatch[1]));
+        const ownerScope = formatOwnerScope('user', userUuid);
+        const [allNodes, speicher] = await Promise.all([
+          router.listAllNodes(),
+          ctx.coreAdmin?.storageQuota?.getUserStorage(userUuid) ?? Promise.resolve(null),
+        ]);
+        const labelMap = new Map(allNodes.map((n) => [n.qualifiedNodeId, n.label]));
+        const limitRaw = Number(req.query?.limit ?? 250);
+        const [locations, pools] = await Promise.all([
+          listObjectLocations(
+            ctx.db,
+            {
+              ownerScope,
+              qualifiedNodeId: queryStringParam(req.query, 'nodeId'),
+              pluginId: queryStringParam(req.query, 'pluginId'),
+              entityUri: queryStringParam(req.query, 'entityUri'),
+              prefix: queryStringParam(req.query, 'prefix'),
+              search: queryStringParam(req.query, 'search'),
+              limit: Number.isFinite(limitRaw) ? limitRaw : 250,
+            },
+            labelMap
+          ),
+          buildScopePoolsSummary({
+            ownerScope,
+            activeNodeId: speicher?.nodeId ?? 'default',
+            allNodes,
+            db: ctx.db,
+            router,
+          }),
+        ]);
+        return {
+          status: 200,
+          body: {
+            ownerScope,
+            locations,
+            pools,
+            totalObjects: locations.length,
+            totalBytes: locations.reduce((acc, item) => acc + item.sizeBytes, 0),
+          },
+        };
+      }
+
+      // ---- POST /users/:userUuid/migrate-objects ----
+      const userMigrateObjectsMatch = path.match(/^\/users\/([^/]+)\/migrate-objects$/);
+      if (method === 'POST' && userMigrateObjectsMatch) {
+        const capErr = requireCapability(ctx, 'core:storage-nodes-manage');
+        if (capErr) return capErr;
+
+        const userUuid = validateUserUuid(decodeURIComponent(userMigrateObjectsMatch[1]));
+        const body = asBodyObject(req.body);
+        const targetNodeId = validateQualifiedNodeId(
+          body.targetQualifiedNodeId ?? body.targetNodeId
+        );
+        const cleanupDelayMinutes = validateCleanupDelayMinutes(body.cleanupDelayMinutes, 0);
+        const objectKeys = Array.isArray(body.objectKeys)
+          ? body.objectKeys.filter((k): k is string => typeof k === 'string')
+          : undefined;
+
+        const result = await migrateScopeObjects({
+          scopeType: 'user',
+          targetId: userUuid,
+          objectKeys,
+          prefix: typeof body.prefix === 'string' ? body.prefix : undefined,
+          entityUri: typeof body.entityUri === 'string' ? body.entityUri : undefined,
+          targetQualifiedNodeId: targetNodeId,
+          cleanupDelayMinutes,
+          db: ctx.db,
+          router,
+          coreAdmin: ctx.coreAdmin,
+        });
+        return { status: 200, body: result };
+      }
+
+      // ---- POST /copy-objects (Ebene 2: verifizierte Cross-Scope-Kopie) ----
+      if (method === 'POST' && path === '/copy-objects') {
+        const capErr = requireCapability(ctx, 'core:storage-nodes-manage');
+        if (capErr) return capErr;
+
+        const body = asBodyObject(req.body);
+        const src = parseOwnerScope(body.sourceOwnerScope);
+        const dst = parseOwnerScope(body.targetOwnerScope);
+        const rawItems = Array.isArray(body.items) ? body.items : [];
+        const items = rawItems
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            sourceKey: String(item.sourceKey ?? ''),
+            targetKey: String(item.targetKey ?? ''),
+            pluginId: typeof item.pluginId === 'string' ? item.pluginId : undefined,
+            entityUri: typeof item.entityUri === 'string' ? item.entityUri : undefined,
+          }));
+        const targetNodeId =
+          typeof body.targetNodeId === 'string' && body.targetNodeId.trim().length > 0
+            ? validateQualifiedNodeId(body.targetNodeId)
+            : undefined;
+
+        const result = await copyObjectsAcrossScopes({
+          sourceScopeType: src.scopeType,
+          sourceTargetId: src.targetId,
+          targetScopeType: dst.scopeType,
+          targetTargetId: dst.targetId,
+          items,
+          targetNodeId,
           db: ctx.db,
           router,
           coreAdmin: ctx.coreAdmin,
@@ -998,9 +1371,9 @@ export function createStorageBackendPlugin(
 
       // ---- GET /cleanup-queue ----
       if (method === 'GET' && path === '/cleanup-queue') {
-        const limit = parseOptionalInt(req.query?.limit, 100);
+        const limitRaw = Number(req.query?.limit ?? 100);
         const [entries, counts] = await Promise.all([
-          listCleanupQueue(ctx.db, limit),
+          listCleanupQueue(ctx.db, Number.isFinite(limitRaw) ? limitRaw : 100),
           countCleanupQueue(ctx.db),
         ]);
         return {
@@ -1015,66 +1388,59 @@ export function createStorageBackendPlugin(
 
       // ---- POST /cleanup-queue/process ----
       if (method === 'POST' && path === '/cleanup-queue/process') {
+        const capErr = requireCapability(ctx, 'storage:provider');
+        if (capErr) return capErr;
+
         const body = asBodyObject(req.body);
-        const limit = parseOptionalInt(body.limit, 100);
+        const limit = typeof body.limit === 'number' ? body.limit : 100;
         const includeScheduled = body.includeScheduled === true;
+
         const result = await processCleanupQueue(ctx.db, router, { limit, includeScheduled });
         return { status: 200, body: result };
       }
 
       // ---- DELETE /cleanup-queue/:id ----
-      const cleanupDeleteMatch = path.match(/^\/cleanup-queue\/([^/]+)$/);
+      const cleanupDeleteMatch = path.match(/^\/cleanup-queue\/(\d+)$/);
       if (method === 'DELETE' && cleanupDeleteMatch) {
-        const id = Number(decodeURIComponent(cleanupDeleteMatch[1]));
-        if (!Number.isInteger(id) || id <= 0) {
-          return {
-            status: 400,
-            body: { fehler: 'Ungültige Cleanup-Queue-ID.', code: 'INVALID_CLEANUP_ID' },
-          };
-        }
+        const id = Number(cleanupDeleteMatch[1]);
         const removed = await removeCleanupQueueEntry(ctx.db, id);
         if (!removed) {
           return {
             status: 404,
-            body: { fehler: 'Cleanup-Eintrag wurde nicht gefunden.', code: 'NOT_FOUND' },
+            body: { fehler: `Cleanup-Eintrag #${id} nicht gefunden.`, code: 'CLEANUP_NOT_FOUND' },
           };
         }
-        return { status: 200, body: { removed: true, id } };
+        return { status: 200, body: { deleted: true, id } };
       }
 
       // ---- GET /jobs ----
       if (method === 'GET' && path === '/jobs') {
-        const limit = parseOptionalInt(req.query?.limit, 25);
-        const jobs = await listRecentJobRuns(ctx.db, limit);
+        const limitRaw = Number(req.query?.limit ?? 25);
+        const jobs = await listRecentJobRuns(ctx.db, Number.isFinite(limitRaw) ? limitRaw : 25);
         return { status: 200, body: { jobs } };
       }
 
       return {
         status: 404,
-        body: { fehler: `Unbekannter Endpunkt: ${method} ${path}`, code: 'NOT_FOUND' },
+        body: {
+          fehler: `Unbekannter Storage-Endpunkt: ${method} ${path}`,
+          code: 'ROUTE_NOT_FOUND',
+        },
       };
     } catch (err) {
-      return errorResponse(err);
+      return toErrorResponse(err);
     }
-  };
+  }
 
-  return {
+  return definiereBackendPlugin({
     manifest,
-    migrations: [
-      {
-        name: '001_storage_schema.sql',
-        sql: sql001,
-      },
-      {
-        name: '002_scope_quotas.sql',
-        sql: sql002,
-      },
-    ],
+    migrations: STORAGE_MIGRATIONS,
     storageProvider,
     handleRequest,
-    router,
-  };
+  });
 }
 
-export const backendPlugin: SidelineBackendPlugin = createStorageBackendPlugin();
+const backendPlugin = createStorageBackendPlugin();
+
+export { StorageDriverRouter, manifest };
 export default backendPlugin;

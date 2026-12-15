@@ -8,7 +8,7 @@ import type { QuotaUpdateInput, StorageOwnerScopeType } from '../types/storage';
 type SizeUnit = 'MB' | 'GB';
 type QuotaModalMode = 'disabled' | 'limited' | 'unlimited';
 
-const CLUB_PRESETS: Array<{ label: string; bytes: number; unit: SizeUnit; value: number }> = [
+const SPACE_PRESETS: Array<{ label: string; bytes: number; unit: SizeUnit; value: number }> = [
   { label: '500 MB', bytes: 500 * BYTES_PER_MIB, unit: 'MB', value: 500 },
   { label: '5 GB', bytes: 5 * BYTES_PER_GIB, unit: 'GB', value: 5 },
   { label: '25 GB', bytes: 25 * BYTES_PER_GIB, unit: 'GB', value: 25 },
@@ -46,6 +46,7 @@ export interface QuotaModalTarget {
   usedBytes: number;
   softLimitPercent: number;
   explicitUnlimited?: boolean;
+  allowZero?: boolean;
 }
 
 export interface QuotaModalProps {
@@ -67,11 +68,12 @@ export function QuotaModal({
 }: QuotaModalProps) {
   const t = getWoerterbuch(locale);
   const isUserScope = target.scopeType === 'user';
-  const presets = isUserScope ? USER_PRESETS : CLUB_PRESETS;
+  const supportsZero = isUserScope || Boolean(target.allowZero);
+  const presets = isUserScope ? USER_PRESETS : SPACE_PRESETS;
 
   const isUnconfigured =
     !isUserScope && target.quotaBytes === null && !target.explicitUnlimited;
-  const startDisabled = isUserScope && target.quotaBytes === 0;
+  const startDisabled = supportsZero && target.quotaBytes === 0;
   const startUnlimited =
     target.quotaBytes === null && (isUserScope || Boolean(target.explicitUnlimited));
 
@@ -248,12 +250,12 @@ export function QuotaModal({
           {/* Segmentierte Modus-Auswahl */}
           <div
             className={`grid gap-1 rounded-sl-md border border-sl-border bg-sl-canvas p-1 ${
-              isUserScope ? 'grid-cols-3' : 'grid-cols-2'
+              supportsZero ? 'grid-cols-3' : 'grid-cols-2'
             }`}
             role="radiogroup"
             aria-label={t.quotaValueLabel}
           >
-            {isUserScope && (
+            {supportsZero && (
               <button
                 type="button"
                 onClick={() => setMode('disabled')}

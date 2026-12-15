@@ -8,6 +8,7 @@ import { StorageQuotasPanel } from './StorageQuotasPanel';
 export function StorageSettingsPanels({
   panelId,
   target,
+  space,
   locale,
   apiFetch,
   onContextRefresh,
@@ -15,20 +16,22 @@ export function StorageSettingsPanels({
   const api = useMemo(() => createStorageApiClient(apiFetch), [apiFetch]);
 
   const isAccountPanel = panelId === 'account-storage' || target === 'account';
-  const isClubPanel = panelId === 'club-storage' || target === 'club';
+  const isSpacePanel = panelId === 'space-storage' || target === 'space';
 
   return (
     <div data-sl-plugin="storage" className="sideline-storage-root">
       {isAccountPanel ? (
         <SelfServiceStoragePanel
           scopeMode="account"
+          space={null}
           api={api}
           locale={locale}
           onContextRefresh={onContextRefresh}
         />
-      ) : isClubPanel ? (
+      ) : isSpacePanel ? (
         <SelfServiceStoragePanel
-          scopeMode="club"
+          scopeMode="space"
+          space={space}
           api={api}
           locale={locale}
           onContextRefresh={onContextRefresh}

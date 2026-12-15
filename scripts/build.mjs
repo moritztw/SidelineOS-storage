@@ -9,7 +9,7 @@ const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const CLEAN_DIST = process.argv.includes('--clean');
 const PLUGIN_SCOPE_SELECTOR = '[data-sl-plugin="storage"]';
 
-/** Verbindliche ImportMap-Externals aus SidelineOS-Core (SDK v2.0). */
+/** Verbindliche ImportMap-Externals aus SidelineOS-Core (SDK v3.0). */
 const CORE_IMPORTMAP_EXTERNALS = [
   'react',
   'react/jsx-runtime',

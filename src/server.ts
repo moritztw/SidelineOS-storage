@@ -1,12 +1,11 @@
-import {
-  definiereBackendPlugin,
-  type PluginBackendAnfrage,
-  type PluginBackendAntwort,
-  type PluginBackendKontext,
-  type PluginSqlMigration,
-  type PrivilegiertePluginPermission,
-  type SidelineBackendPlugin,
-  type StorageDriverNodeDescriptor,
+import type {
+  PluginBackendAnfrage,
+  PluginBackendAntwort,
+  PluginBackendKontext,
+  PluginSqlMigration,
+  PrivilegiertePluginPermission,
+  SidelineBackendPlugin,
+  StorageDriverNodeDescriptor,
 } from '@sidelineos/plugin-sdk';
 import migration001Sql from '../migrations/001_storage_schema.sql';
 import migration002Sql from '../migrations/002_scope_quotas.sql';
@@ -1432,15 +1431,15 @@ export function createStorageBackendPlugin(): SidelineBackendPlugin {
     }
   }
 
-  return definiereBackendPlugin({
+  return {
     manifest,
     migrations: STORAGE_MIGRATIONS,
     storageProvider,
     handleRequest,
-  });
+  };
 }
 
-const backendPlugin = createStorageBackendPlugin();
+export const backendPlugin: SidelineBackendPlugin = createStorageBackendPlugin();
 
 export { StorageDriverRouter, manifest };
 export default backendPlugin;

@@ -174,6 +174,13 @@ async function runBuild() {
     },
   });
 
+  const serverCode = await fs.readFile(path.join(DIST_DIR, 'server.js'), 'utf8');
+  if (/from\s+["']@sidelineos\/plugin-sdk["']/.test(serverCode)) {
+    throw new Error(
+      'Server-Bundle-Guard fehlgeschlagen: dist/server.js darf keinen Runtime-Import von "@sidelineos/plugin-sdk" enthalten (nur `import type` verwenden).'
+    );
+  }
+
   const cssBytes = await buildClientCss();
   const clientStat = await fs.stat(path.join(DIST_DIR, 'client.js'));
   const serverStat = await fs.stat(path.join(DIST_DIR, 'server.js'));

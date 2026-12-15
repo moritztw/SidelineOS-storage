@@ -1,26 +1,10 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { register } from 'node:module';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-
-// Externes `@sidelineos/plugin-sdk` wird zur Laufzeit vom Host bereitgestellt; fuer isolierte Node-Tests aufloesen.
-register(
-  `data:text/javascript,${encodeURIComponent(`
-    export async function resolve(specifier, context, nextResolve) {
-      if (specifier === '@sidelineos/plugin-sdk') {
-        return {
-          shortCircuit: true,
-          url: 'data:text/javascript,' + encodeURIComponent('export const definiereBackendPlugin = (p) => p; export const definiereFrontendPlugin = (p) => p;'),
-        };
-      }
-      return nextResolve(specifier, context);
-    }
-  `)}`
-);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -934,6 +918,10 @@ test('1. Manifest (SDK v3.0 / v0.3.0), Migrationen 001–003, Build-Bundles & Do
   assert.ok(serverBundle.length > 5000);
   assert.ok(clientBundle.length > 5000);
   assert.ok(!serverBundle.includes('@aws-sdk'), 'Server-Bundle darf kein @aws-sdk enthalten');
+  assert.ok(
+    !/from\s+["']@sidelineos\/plugin-sdk["']/.test(serverBundle),
+    'Server-Bundle darf keinen Runtime-Import von @sidelineos/plugin-sdk enthalten'
+  );
   assert.match(clientCss, /\[data-sl-plugin="?storage"?\]/, 'CSS muss unter [data-sl-plugin="storage"] gescoped sein');
   assert.ok(!/@layer\s+base\s*\{/.test(clientCss), 'CSS darf keinen globalen @layer base-Block enthalten');
 
